@@ -8,19 +8,18 @@ RUN npm ci --registry=https://registry.npmmirror.com
 COPY app/ ./
 RUN npm run build:h5
 
-FROM beevelop/cordova:v11.1.0 AS cordova
+# beevelop 已改用 CalVer（vYYYY.MM.MICRO），旧标签 v11.1.0 已下线
+FROM beevelop/cordova:v2025.08.3 AS cordova
 WORKDIR /work
-# Cordova Android 平台需要 JDK/Android SDK（镜像已带）
 RUN cordova create paike-shell com.paike.pilot "排课副驾" \
     && cd paike-shell \
-    && cordova platform add android@12.0.1
+    && cordova platform add android
 
 COPY --from=h5 /src/dist/build/h5/ /work/paike-shell/www/
 WORKDIR /work/paike-shell
 
 # 允许明文 HTTP 访问局域网 API（debug）
-RUN mkdir -p res/xml \
-    && printf '%s\n' \
+RUN printf '%s\n' \
       '<?xml version="1.0" encoding="utf-8"?>' \
       '<widget id="com.paike.pilot" version="1.0.0" xmlns="http://www.w3.org/ns/widgets" xmlns:cdv="http://cordova.apache.org/ns/1.0">' \
       '  <name>排课副驾</name>' \
@@ -29,10 +28,17 @@ RUN mkdir -p res/xml \
       '  <allow-intent href="http://*/*" />' \
       '  <allow-intent href="https://*/*" />' \
       '  <preference name="AndroidInsecureFileModeEnabled" value="true" />' \
+      '  <preference name="AndroidXEnabled" value="true" />' \
       '</widget>' > config.xml
 
-RUN cordova build android --debug
+RUN cordova build android --debug \
+    && find platforms/android -name '*-debug.apk' -print
 
 FROM alpine:3.20 AS export
-COPY --from=cordova /work/paike-shell/platforms/android/app/build/outputs/apk/debug/app-debug.apk /out/paike-pilot-debug.apk
+# Cordova/AGP 产物路径偶有变动，按文件名收集
+COPY --from=cordova /work/paike-shell/platforms/android/ /tmp/android/
+RUN mkdir -p /out \
+    && apk=$(find /tmp/android -name '*-debug.apk' | head -n1) \
+    && test -n "$apk" \
+    && cp "$apk" /out/paike-pilot-debug.apk
 CMD ["cp", "/out/paike-pilot-debug.apk", "/artifacts/paike-pilot-debug.apk"]
