@@ -60,10 +60,14 @@ def build_messages(message: str, context: dict, history: list | None = None) -> 
         "课程名单": course_labels,
         "排课设置": {
             "每周上课天数": days, "每天节数": periods,
+            "周总格数": days * periods,
             "上午节数": morning,
             "上午节次": f"1-{morning}", "下午节次": f"{morning + 1}-{periods}",
         },
     }
+    plans = context.get("plans") or []
+    if plans:
+        roster["现有授课计划"] = plans
     user = json.dumps(roster, ensure_ascii=False) + "\n\n排课要求：" + message
     msgs = [{"role": "system", "content": system_prompt()}]
     msgs.extend(_sanitize_history(history))
@@ -179,7 +183,7 @@ def _normalize(raw: dict, context: dict) -> dict:
             out["questions"].extend(problems)
             continue
 
-        # 同堂 / 互斥：teachers 名字列表 → payload.teacher_ids
+        # 同堂 / 互斥：teachers 名字列表 → payload.teacher_ids；可选 scope
         if item["type"] in ("teachers_same_slot", "teachers_mutex"):
             names = c.get("teachers") or c.get("teacher_names") or []
             if not isinstance(names, list):
@@ -196,7 +200,44 @@ def _normalize(raw: dict, context: dict) -> dict:
                     else:
                         ids.append(rid)
                         disp.append(str(nm))
-                item["payload"] = {"teacher_ids": ids}
+                payload: dict = {"teacher_ids": ids}
+                # 可选 scope：courses / classes / plan_ids
+                course_names = c.get("courses") or c.get("course_names") or []
+                if course_names:
+                    if not isinstance(course_names, list):
+                        problems.append(f"第{i}条：courses 须为名字数组")
+                    else:
+                        cids = []
+                        for nm in course_names:
+                            rid = _find_id(k_map, str(nm))
+                            if rid is None:
+                                problems.append(f"第{i}条：找不到课程「{nm}」")
+                            elif rid == "ambiguous":
+                                problems.append(f"第{i}条：课程「{nm}」多义，请写全称")
+                            else:
+                                cids.append(rid)
+                        payload["course_ids"] = cids
+                class_names = c.get("classes") or c.get("class_names") or []
+                if class_names:
+                    if not isinstance(class_names, list):
+                        problems.append(f"第{i}条：classes 须为名字数组")
+                    else:
+                        cids = []
+                        for nm in class_names:
+                            rid = _find_id(c_map, str(nm))
+                            if rid is None:
+                                problems.append(f"第{i}条：找不到班级「{nm}」")
+                            elif rid == "ambiguous":
+                                problems.append(f"第{i}条：班级「{nm}」多义")
+                            else:
+                                cids.append(rid)
+                        payload["class_ids"] = cids
+                if c.get("plan_ids") is not None:
+                    try:
+                        payload["plan_ids"] = [int(x) for x in c["plan_ids"]]
+                    except (TypeError, ValueError):
+                        problems.append(f"第{i}条：plan_ids 须为整数数组")
+                item["payload"] = payload
                 item["display_names"]["teachers"] = disp
                 item["teacher_names"] = disp
 

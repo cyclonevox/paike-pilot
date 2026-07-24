@@ -35,6 +35,7 @@ def parse(payload: ParseIn, conn: sqlite3.Connection = Depends(get_db)):
         "classes": db.rows(conn, "SELECT id, name FROM classes ORDER BY id"),
         "courses": courses,
         "settings": db.get_settings(conn),
+        "plans": db.plans_for_llm(conn),
     }
     history = [h.model_dump() for h in payload.history]
     try:

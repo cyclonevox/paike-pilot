@@ -402,7 +402,9 @@ def _migrate_courses_grade(conn: sqlite3.Connection) -> None:
 
 @contextmanager
 def connect(db_path: Path | None = None):
-    conn = sqlite3.connect(db_path or config.DB_PATH)
+    # FastAPI 对 sync yield 依赖会在不同线程做 enter/exit；默认 check_same_thread
+    # 会在并发请求（如对话 onShow 并行拉 summary+constraints）时 500。
+    conn = sqlite3.connect(db_path or config.DB_PATH, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     try:
@@ -500,3 +502,28 @@ def teachers_with_teaching(conn: sqlite3.Connection) -> list[dict]:
     for t in teachers:
         t["teaching"] = by_tid.get(t["id"], [])
     return teachers
+
+
+def plans_for_llm(conn: sqlite3.Connection) -> list[dict]:
+    """给 LLM roster 用的授课计划摘要（名字 + 周节数）。"""
+    return [
+        {
+            "class": r["class_name"],
+            "course": r["course_label"] or r["course_name"],
+            "teacher": r["teacher_name"],
+            "weekly_count": r["weekly_count"],
+        }
+        for r in rows(
+            conn,
+            f"""
+            SELECT cl.name AS class_name, co.name AS course_name,
+                   {COURSE_LABEL_SQL} AS course_label,
+                   t.name AS teacher_name, p.weekly_count
+            FROM plans p
+            JOIN classes cl ON cl.id = p.class_id
+            JOIN courses co ON co.id = p.course_id
+            JOIN teachers t ON t.id = p.teacher_id
+            ORDER BY p.id
+            """,
+        )
+    ]

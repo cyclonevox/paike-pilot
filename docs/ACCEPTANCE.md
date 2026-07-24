@@ -34,10 +34,26 @@
 | INV-10 | 同班同课程同一天 ≤1 节（除非 weekly_count > days_per_week） | FAIL |
 | INV-11 | 课表行 / 授课计划中，班级与课程双方 grade 均非空时必须相等 | FAIL |
 | INV-12 | 无违反 locked 的 course_unavailable 硬约束的排课（课程禁用时段） | FAIL |
-| INV-13 | 无违反 locked 的 teachers_mutex 硬约束（组内任意两人不同格） | FAIL |
-| INV-14 | 无违反 locked 的 teachers_same_slot 硬约束（组内占用格集合相等） | FAIL |
+| INV-13 | 无违反 locked 的 teachers_mutex：在约束 **scope 内** 组内任意两人不同格；scope 空=整周全部课 | FAIL |
+| INV-14 | 无违反 locked 的 teachers_same_slot：在约束 **scope 内** 组内占用格集合相等；scope 空=整周全部课；同堂周课时按 scope 内 plan 合计须一致 | FAIL |
 
 软约束（hard=0）不列入 FAIL，但 `verify` 输出违反数作为 WARN 供观察。
+
+---
+
+## 2b. 原语层（Effect）
+
+设计权威：[`docs/PRIMITIVES.md`](PRIMITIVES.md)。机器可读登记：`harness/primitives_registry.py`。
+
+| 规则 | 说明 |
+|---|---|
+| 独立校验 | `harness/verify_effects.py` 校验 placements 是否满足 IR effects；**禁止 import `app.scheduler`** |
+| active | registry 中 `status=active` 的 Effect 必须有金标，且 `compile→solve→verify_effects` 全绿 |
+| planned | 仅登记 + skip/xfail；**不得**对未实现 Effect 假 PASS |
+| 改闭包 | 先改 `PRIMITIVES.md` → registry → 再实现 IR / 校验 / 算法 / INV |
+| meta | `scheduler` / `catalog.compile` 产出的 Effect 类型 ⊆ `registry.active` |
+
+强制入口：`python harness/verify_effects.py --self-test` + `pytest harness/test_primitives.py`（已含于一键验收）。
 
 ---
 
@@ -48,7 +64,7 @@
 - 单一 plan 无约束 → 全部排上，满足 INV-1..14。
 - teacher_unavailable 全封死 → 该 plan 进 unplaced，其余正常。
 - course_unavailable 封死上午 → 该课程不得出现在上午格；与 plan_fixed 冲突 → 抛错。
-- teachers_mutex / teachers_same_slot → 满足 INV-13/14；同堂要求周课时总和一致。
+- teachers_mutex / teachers_same_slot → 满足 INV-13/14；可带 scope（plan/course/class/时段），空 scope=全课表；同堂按 scope 内周课时合计一致。
 - 两条 plan_fixed 撞同一格 → run 返回 4xx 且说明冲突，不落库。
 - 同 seed 两次求解结果完全一致（确定性）。
 - weekly_count > 可排格数 → 超出部分进 unplaced，INV-4 成立。

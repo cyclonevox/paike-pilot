@@ -51,21 +51,83 @@ def test_same_slot_equal_occupation():
     assert busy1 == busy2 and len(busy1) == 3
 
 
+def test_mutex_scoped_by_course_allows_other_overlap():
+    """互斥只限 course=1：course=2 的课可以同格。"""
+    plans = [
+        _plan(1, 1, 1, 1, n=2),  # T1 课1
+        _plan(2, 2, 1, 2, n=2),  # T2 课1 — 互斥
+        _plan(3, 1, 2, 1, n=2),  # T1 课2
+        _plan(4, 2, 2, 2, n=2),  # T2 课2 — 可不互斥
+    ]
+    cons = [{
+        "type": "teachers_mutex", "hard": 1,
+        "payload": {"teacher_ids": [1, 2], "course_ids": [1]},
+    }]
+    r = scheduler.solve(plans, cons, SETTINGS, seed=3, max_backtracks=20000)
+    assert r["unplaced"] == []
+    c1 = {(e["day"], e["period"]) for e in r["placements"] if e["course_id"] == 1}
+    # 课1 上两人不得同格
+    t1c1 = {(e["day"], e["period"]) for e in r["placements"]
+            if e["teacher_id"] == 1 and e["course_id"] == 1}
+    t2c1 = {(e["day"], e["period"]) for e in r["placements"]
+            if e["teacher_id"] == 2 and e["course_id"] == 1}
+    assert not (t1c1 & t2c1)
+    assert c1 == t1c1 | t2c1
+
+
+def test_same_slot_scoped_by_course():
+    """同堂只限 course=1：两人另有不同课时数的其它课，全表同堂会校验失败，scoped 可解。"""
+    plans = [
+        _plan(1, 1, 1, 1, n=3),  # 同堂课
+        _plan(2, 2, 1, 2, n=3),
+        _plan(3, 1, 2, 1, n=2),  # T1 额外
+        _plan(4, 2, 2, 2, n=1),  # T2 额外不同
+    ]
+    cons = [{
+        "type": "teachers_same_slot", "hard": 1,
+        "payload": {"teacher_ids": [1, 2], "course_ids": [1]},
+    }]
+    r = scheduler.solve(plans, cons, SETTINGS, seed=9, max_backtracks=30000)
+    assert r["unplaced"] == []
+    s1 = {(e["day"], e["period"]) for e in r["placements"]
+          if e["teacher_id"] == 1 and e["course_id"] == 1}
+    s2 = {(e["day"], e["period"]) for e in r["placements"]
+          if e["teacher_id"] == 2 and e["course_id"] == 1}
+    assert s1 == s2 and len(s1) == 3
+
+
+def test_compile_scope_slots():
+    row = {
+        "type": "teachers_mutex", "hard": 1,
+        "day": None, "period_start": 1, "period_end": 4,
+        "payload": {"teacher_ids": [1, 2]},
+    }
+    effects = constraint_catalog.compile_constraints([row], SETTINGS)
+    assert len(effects) == 1
+    e = effects[0]
+    assert e.scope.slots is not None
+    assert (1, 1) in e.scope.slots and (1, 5) not in e.scope.slots
+
+
 def test_skill_matches_catalog():
     text = llm_skills.build_scheduling_skill()
     assert "teachers_same_slot" in text
     assert "teachers_mutex" in text
     assert constraint_catalog.llm_type_fragments() in text
     assert "禁止" in text and "timetable" in text
+    assert "组合示例" in text
+    assert "类推" in text
+    assert "一成" in text  # 百分比靠拼 weekly_count，非机械规则表
 
 
 def test_llm_maps_same_slot_teachers():
     reply = {
         "understood": True,
-        "summary": "王志强与李秀兰同堂",
+        "summary": "王志强与李秀兰音乐同堂",
         "constraints": [{
             "type": "teachers_same_slot",
             "teachers": ["王志强", "李秀兰"],
+            "courses": ["三年级·音乐"],
             "note": "同堂",
         }],
         "questions": [],
@@ -73,7 +135,7 @@ def test_llm_maps_same_slot_teachers():
     ctx = {
         "teachers": [{"id": 1, "name": "王志强"}, {"id": 2, "name": "李秀兰"}],
         "classes": [],
-        "courses": [],
+        "courses": [{"id": 9, "name": "音乐", "grade": "三年级", "label": "三年级·音乐"}],
         "settings": SETTINGS,
     }
     draft = llm.parse_constraints(
@@ -81,6 +143,7 @@ def test_llm_maps_same_slot_teachers():
     assert draft["understood"]
     c = draft["constraints"][0]
     assert c["payload"]["teacher_ids"] == [1, 2]
+    assert c["payload"]["course_ids"] == [9]
 
 
 def test_tools_plan_draft_then_commit(client, seeded):

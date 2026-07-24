@@ -54,6 +54,7 @@ def plan(payload: PlanIn, conn=Depends(get_db)):
         "classes": db.rows(conn, "SELECT id, name FROM classes ORDER BY id"),
         "courses": courses,
         "settings": db.get_settings(conn),
+        "plans": db.plans_for_llm(conn),
     }
     try:
         parsed = llm.parse_constraints(

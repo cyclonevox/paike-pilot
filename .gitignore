@@ -10,3 +10,4 @@ app/unpackage/
 artifacts/
 .pytest_cache/
 .ruff_cache/
+.cursor/

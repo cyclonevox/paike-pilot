@@ -5,8 +5,36 @@ slot 当前仅为 (day, period)；未来可扩 week_parity 等维，仍走 forbi
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Iterable
+
+
+@dataclass(frozen=True)
+class TeacherRelScope:
+    """同堂/互斥作用域。某维为 None 表示不限制；全 None = 整周全部课。"""
+    plan_ids: frozenset[int] | None = None
+    course_ids: frozenset[int] | None = None
+    class_ids: frozenset[int] | None = None
+    slots: frozenset[tuple[int, int]] | None = None  # (day, period)
+
+    def matches_entity(self, les: dict) -> bool:
+        if self.plan_ids is not None:
+            pid = les.get("plan_id", les.get("id"))
+            if pid not in self.plan_ids:
+                return False
+        if self.course_ids is not None and les.get("course_id") not in self.course_ids:
+            return False
+        if self.class_ids is not None and les.get("class_id") not in self.class_ids:
+            return False
+        return True
+
+    def matches_slot(self, d: int, p: int) -> bool:
+        if self.slots is None:
+            return True
+        return (d, p) in self.slots
+
+    def matches(self, les: dict, d: int, p: int) -> bool:
+        return self.matches_entity(les) and self.matches_slot(d, p)
 
 
 @dataclass(frozen=True)
@@ -44,14 +72,16 @@ class CapTeacherDay:
 
 @dataclass(frozen=True)
 class SameSlot:
-    """同堂：组内老师占用格集合必须相等（要求 weekly_count 相同）。"""
+    """同堂：scope 内组内老师占用格集合必须相等。"""
     teacher_ids: frozenset[int]
+    scope: TeacherRelScope = field(default_factory=TeacherRelScope)
 
 
 @dataclass(frozen=True)
 class MutexTeachers:
-    """互斥：组内任意两人不得同 (day, period)。"""
+    """互斥：scope 内组内任意两人不得同 (day, period)。"""
     teacher_ids: frozenset[int]
+    scope: TeacherRelScope = field(default_factory=TeacherRelScope)
 
 
 Effect = (

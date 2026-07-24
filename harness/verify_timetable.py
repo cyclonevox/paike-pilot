@@ -31,24 +31,67 @@ CONSTRAINT_TYPES = {
 }
 
 
-def _payload_teacher_ids(c) -> list[int]:
+def _payload_dict(c) -> dict:
     raw = c["payload"] if "payload" in c.keys() else None
     if raw is None or raw == "":
-        return []
+        return {}
     if isinstance(raw, dict):
-        data = raw
-    else:
-        try:
-            data = json.loads(raw)
-        except (TypeError, json.JSONDecodeError):
-            return []
+        return raw
+    try:
+        return json.loads(raw)
+    except (TypeError, json.JSONDecodeError):
+        return {}
+
+
+def _payload_teacher_ids(c) -> list[int]:
     out = []
-    for x in data.get("teacher_ids") or []:
+    for x in _payload_dict(c).get("teacher_ids") or []:
         try:
             out.append(int(x))
         except (TypeError, ValueError):
             continue
     return out
+
+
+def _payload_id_set(c, key: str) -> frozenset[int] | None:
+    p = _payload_dict(c)
+    if key not in p:
+        return None
+    raw = p.get(key)
+    if raw is None:
+        return None
+    out = []
+    for x in raw or []:
+        try:
+            out.append(int(x))
+        except (TypeError, ValueError):
+            continue
+    return frozenset(out)
+
+
+def _scope_slots(c, days: int) -> frozenset[tuple[int, int]] | None:
+    if c["period_start"] is None:
+        return None
+    pe = c["period_end"] if c["period_end"] is not None else c["period_start"]
+    day_list = list(range(1, days + 1)) if c["day"] is None else [c["day"]]
+    return frozenset((d, p) for d in day_list for p in range(c["period_start"], pe + 1))
+
+
+def _entry_in_rel_scope(e, c, days: int) -> bool:
+    """课表行是否落入该同堂/互斥约束的 scope。"""
+    plans = _payload_id_set(c, "plan_ids")
+    courses = _payload_id_set(c, "course_ids")
+    classes = _payload_id_set(c, "class_ids")
+    if plans is not None and e["plan_id"] not in plans:
+        return False
+    if courses is not None and e["course_id"] not in courses:
+        return False
+    if classes is not None and e["class_id"] not in classes:
+        return False
+    slots = _scope_slots(c, days)
+    if slots is not None and (e["day"], e["period"]) not in slots:
+        return False
+    return True
 
 
 @dataclass
@@ -243,32 +286,36 @@ def verify(conn: sqlite3.Connection) -> Report:
         if bad:
             rep.violations.append(f"INV-11 课表年级不一致: {label(e)} {bad}")
 
-    # ---- INV-13：老师互斥 — 组内任意两人不得同 (day, period) ----
-    busy_by_teacher: dict[int, set] = defaultdict(set)
-    for e in tt:
-        busy_by_teacher[e["teacher_id"]].add((e["day"], e["period"]))
-
+    # ---- INV-13：老师互斥 — scope 内组内任意两人不得同格（空 scope=全部课）----
     for c in constraints:
         if c["type"] != "teachers_mutex" or not c["hard"]:
             continue
         ids = _payload_teacher_ids(c)
+        scoped: dict[int, set] = defaultdict(set)
+        for e in tt:
+            if e["teacher_id"] in ids and _entry_in_rel_scope(e, c, days):
+                scoped[e["teacher_id"]].add((e["day"], e["period"]))
         for i, a in enumerate(ids):
             for b in ids[i + 1:]:
-                overlap = busy_by_teacher[a] & busy_by_teacher[b]
+                overlap = scoped[a] & scoped[b]
                 for d, p in sorted(overlap):
                     na = names["teacher"].get(a, a)
                     nb = names["teacher"].get(b, b)
                     rep.violations.append(
                         f"INV-13 互斥同格: 约束#{c['id']} {na} 与 {nb} 同在 周{d}第{p}节")
 
-    # ---- INV-14：老师同堂 — 组内占用格集合必须相等 ----
+    # ---- INV-14：老师同堂 — scope 内占用格集合必须相等 ----
     for c in constraints:
         if c["type"] != "teachers_same_slot" or not c["hard"]:
             continue
         ids = _payload_teacher_ids(c)
         if len(ids) < 2:
             continue
-        sets = {tid: frozenset(busy_by_teacher[tid]) for tid in ids}
+        scoped = {tid: set() for tid in ids}
+        for e in tt:
+            if e["teacher_id"] in ids and _entry_in_rel_scope(e, c, days):
+                scoped[e["teacher_id"]].add((e["day"], e["period"]))
+        sets = {tid: frozenset(scoped[tid]) for tid in ids}
         uniq = set(sets.values())
         if len(uniq) > 1:
             detail = ", ".join(

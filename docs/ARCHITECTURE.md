@@ -2,6 +2,7 @@
 
 > AI 辅助排课系统：录入老师/班级/课程 → 对话式声明排课要求 → 自动排课 → 导出/分享课表。
 > 本文档是架构层面的**唯一权威来源**，任何代码改动与本文档冲突时，先更新文档再改代码。
+> IR 原语闭包另见 [`docs/PRIMITIVES.md`](PRIMITIVES.md)（改 Effect 先改该文）。
 
 ---
 
@@ -92,15 +93,24 @@ LLM 解析结果是**草案（draft）**，前端展示"我理解为……"，�
 | course_unavailable | 课程禁用时段（某课不排在某时段；可限班） | course_id, class_id?, day?, period_start, period_end |
 | plan_fixed | 把某班某课程钉死在指定节次 | class_id, course_id, day, period_start(=period_end) |
 | teacher_max_per_day | 老师每天最多 N 节课 | teacher_id, value |
-| teachers_same_slot | 同堂：组内老师占用格集合相等 | payload.teacher_ids（≥2；周课时总和须相同） |
-| teachers_mutex | 互斥：组内任意两人不得同格 | payload.teacher_ids（≥2） |
+| teachers_same_slot | 同堂：scope 内占用格集合相等 | payload.teacher_ids（≥2）+ 可选 scope；scope 内周课时合计须相同 |
+| teachers_mutex | 互斥：scope 内任意两人不得同格 | payload.teacher_ids（≥2）+ 可选 scope |
 
 公共字段：`day` NULL 表示"每天"；`payload` JSON（同堂/互斥等）；
 `hard` 1=硬约束（不可违反）/0=软约束（只参与打分）；
 `locked` 0=草案/1=生效；`source` manual/chat。
 
-约束经 catalog **compile** 为 IR effects（forbid/fix/cap/same_slot/mutex）；
+**同堂/互斥 scope**（均可选，全空=整周该老师全部课，保留旧语义）：
+- `payload.plan_ids` / `course_ids` / `class_ids`：只把匹配的授课计划课时计入关系；
+- 约束行上的 `day` + `period_start`/`period_end`：只在该时段窗内计入关系。
+想「所有课互斥/同堂」→ 不填 scope 即可。
+
+约束经 catalog **compile** 为 IR effects（forbid/fix/cap/same_slot/mutex，后两者带 scope）；
 `scheduler.solve` **只吃 effects**，禁止再按 type 打补丁。
+
+**原语闭包**：设计权威见 [`docs/PRIMITIVES.md`](PRIMITIVES.md)；机器登记
+`harness/primitives_registry.py`；独立校验 `harness/verify_effects.py`（禁 import scheduler）。
+新 Effect 须先改 PRIMITIVES + registry + 金标，再实现算法。Bound / Block / Isolated 等为 planned，未进现网 IR。
 
 ### 3.3 timetable / unplaced / schedule_runs（课表版本）
 `timetable: id, run_id, class_id, course_id, teacher_id, plan_id, day, period`。
@@ -167,7 +177,9 @@ POST /api/schedule/run → 新 run_id 追加课表版本并标为 current → �
 主数据字段登记在 `entity_catalog`；列表列与课表轴登记在 `view_catalog`
 （`GET /api/meta/views`）。UI DynamicEntityForm / 课表网格与 LLM Skill 同源。
 对话为主壳（默认首页），确认卡走 `tools/commit`；数据页写路径同一套 `writeViaTool`。
-运行时 LLM System = `llm_skills`，禁止直接写 timetable。课表轴当前仅为 `(day, period)`。
+运行时 LLM System = `llm_skills`（catalog 生成积木说明 + **组合示例**引导类推，
+禁止堆话术 if-then；禁止直接写 timetable）。课表轴当前仅为 `(day, period)`。
+用户消息附带名单、排课设置（含周总格数）与现有授课计划摘要，供模型自行换算组合。
 
 ### 4.3 导出流程
 GET /api/export/timetable.xlsx → openpyxl 生成：

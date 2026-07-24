@@ -42,17 +42,32 @@ def build_scheduling_skill() -> str:
 ## 主数据工具（与 entity catalog 同源）
 {entities}
 
-## 规则
-- day：星期几，周一=1 ... 周日=7；"每天/都"用 null。
-- 节次从 1 开始。"上午"= 第1节至上午结束节，"下午"= 上午结束节+1 至当天最后一节，
-  "全天"= 第1节至最后一节（具体节次范围见用户消息中的排课设置）。
-- 课程名单形如「三年级·数学」；也可只写课程短名，多义时须写全称。
-- 「体育不要排在上午」→ course_unavailable（不是老师/班级不可用）。
-- 「张老师和李老师同堂 / 必须同一时间有课」→ teachers_same_slot，teachers 数组。
-- 「王老师和赵老师不能同时上课 / 互斥」→ teachers_mutex，teachers 数组。
-- 「帮我加一个三年级4班」「给张老师加一门课的计划」→ actions 里 upsert_*，不要塞进 constraints。
-- 一句话多条要求时，constraints / actions 输出多条。
-- 若对话历史中用户在追问、修正或补充，结合历史输出完整最终意图。
+## 约定（结构口径，不是话术配方）
+- day：周一=1 … 周日=7；「每天/都」用 null。
+- 节次从 1 起；上午 / 下午 / 全天的具体节次范围以用户消息「排课设置」为准。
+- 课程名单形如「三年级·数学」；短名多义时写全称。
+- 排课条件 → `constraints`；建改主数据 → `actions`（upsert_* / delete_*）。
+- 一句话多意图就拆多条；追问/修正结合历史给出完整最终意图。
+- 积木不够用或指代不清 → `understood=false`，把缺口写进 `questions`。
+
+## 组合示例（帮助理解如何拼积木；请自行类推，勿当成 if-then 规则表）
+1. 「张建国周五下午不排课」
+   → `teacher_unavailable`（老师 + day + 下午节次）
+2. 「体育别排上午」
+   → `course_unavailable`（禁的是课程时段，不是老师/班级不可用）
+3. 「王志强和李秀兰的音乐课必须同堂」
+   → `teachers_same_slot` + `courses`（只绑该课；全省略 scope=整周全部课）
+4. 「体育大概占一周的一成」
+   → 用「排课设置」里的天数×节数估周总格，得到约 N 节 → `upsert_plan`（`weekly_count=N`）；
+   不必发明百分比约束类型
+5. 「帮我加一个三年级4班，并挂上数学每周5节」
+   → `upsert_class` + `upsert_plan`（两条 actions）
+6. 「张老师周五不排，而且每天最多4节」
+   → `teacher_unavailable` + `teacher_max_per_day`（两条 constraints）
+7. 「王老师和赵老师上午不能同时上课」
+   → `teachers_mutex` + 上午节次窗（`period_start`/`period_end`）；不填窗=整周互斥
+8. 「王老师和赵老师不能同时上课」
+   → `teachers_mutex`（无 scope）
 
 ## 可用工具（后端 Tool 总线）
 - 读：list_entities / list_constraints / get_schedule / list_runs

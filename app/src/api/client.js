@@ -144,6 +144,20 @@ export function dayCn(day) {
 	return day ? `周${WEEK_CN[day - 1]}` : '每天'
 }
 
+function _relScopeHint(c) {
+	const bits = []
+	const p = c.payload || {}
+	if (p.course_ids && p.course_ids.length) bits.push('限课程')
+	if (p.class_ids && p.class_ids.length) bits.push('限班级')
+	if (p.plan_ids && p.plan_ids.length) bits.push('限计划')
+	if (c.period_start != null) {
+		const day = dayCn(c.day)
+		const span = `第${c.period_start}${c.period_end && c.period_end !== c.period_start ? '-' + c.period_end : ''}节`
+		bits.push(`${day}${span}`)
+	}
+	return bits.length ? `（${bits.join('·')}）` : '（全课表）'
+}
+
 // 把约束对象渲染为人类可读中文（与后端约束模型一一对应）
 export function describeConstraint(c) {
 	const day = dayCn(c.day)
@@ -168,9 +182,9 @@ export function describeConstraint(c) {
 				? `${c.class_name}的${course} ${day}${span} 不排`
 				: `${course} ${day}${span} 不排`
 		case 'teachers_same_slot':
-			return `${groupNames || '多位老师'} 同堂（占用格相同）`
+			return `${groupNames || '多位老师'} 同堂${_relScopeHint(c)}`
 		case 'teachers_mutex':
-			return `${groupNames || '多位老师'} 互斥（不能同时上课）`
+			return `${groupNames || '多位老师'} 互斥${_relScopeHint(c)}`
 		default:
 			return c.type
 	}

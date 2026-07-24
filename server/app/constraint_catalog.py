@@ -80,6 +80,105 @@ def _teacher_ids_from_row(row: dict) -> list[int]:
     return out
 
 
+def _id_set(raw) -> frozenset[int] | None:
+    """payload 里某维：缺省/None → 不限制；显式空列表 → 非法由校验抓。"""
+    if raw is None:
+        return None
+    if not isinstance(raw, (list, tuple, set, frozenset)):
+        raise ValueError("scope 字段须为 id 数组")
+    out = []
+    for x in raw:
+        try:
+            out.append(int(x))
+        except (TypeError, ValueError) as e:
+            raise ValueError(f"scope id 非法: {x}") from e
+    return frozenset(out)
+
+
+def _scope_from_row(row: dict, settings: dict) -> ir.TeacherRelScope:
+    p = _payload(row)
+    plan_ids = _id_set(p.get("plan_ids")) if "plan_ids" in p else None
+    course_ids = _id_set(p.get("course_ids")) if "course_ids" in p else None
+    class_ids = _id_set(p.get("class_ids")) if "class_ids" in p else None
+    for name, s in (("plan_ids", plan_ids), ("course_ids", course_ids), ("class_ids", class_ids)):
+        if name in p and s is not None and len(s) == 0:
+            raise ValueError(f"{name} 不能为空数组（省略该字段表示不限制）")
+    slots = None
+    if row.get("period_start") is not None:
+        _check_day(row, settings, row.get("type") or "scope")
+        _need_periods(row, settings, row.get("type") or "scope")
+        slots = ir.expand_slots(
+            int(settings["days_per_week"]), row.get("day"),
+            int(row["period_start"]), row.get("period_end"))
+    return ir.TeacherRelScope(
+        plan_ids=plan_ids, course_ids=course_ids, class_ids=class_ids, slots=slots)
+
+
+def _plan_matches_scope_filters(plan: dict, scope: ir.TeacherRelScope) -> bool:
+    return scope.matches_entity(plan)
+
+
+def _v_same_slot(conn: sqlite3.Connection, row: dict) -> None:
+    ids = _teacher_ids_from_row(row)
+    if len(ids) < 2:
+        raise ValueError("teachers_same_slot 至少需要 2 位老师（payload.teacher_ids）")
+    for tid in ids:
+        _need_entity(conn, "teachers", tid, "老师", row["type"])
+    s = db.get_settings(conn)
+    scope = _scope_from_row(row, s)
+    for pid in scope.plan_ids or ():
+        _need_entity(conn, "plans", pid, "授课计划", row["type"])
+    for cid in scope.course_ids or ():
+        _need_entity(conn, "courses", cid, "课程", row["type"])
+    for cid in scope.class_ids or ():
+        _need_entity(conn, "classes", cid, "班级", row["type"])
+    # 同堂：scope 内（实体维）各老师周课时合计须一致
+    totals = []
+    for tid in ids:
+        plans = db.rows(conn, "SELECT * FROM plans WHERE teacher_id = ?", (tid,))
+        n = sum(int(p["weekly_count"]) for p in plans if _plan_matches_scope_filters(p, scope))
+        totals.append(n)
+    if len(set(totals)) > 1:
+        raise ValueError(
+            "同堂老师在 scope 内的周课时总和必须相同（当前："
+            + ", ".join(f"id={a}:{b}" for a, b in zip(ids, totals))
+            + "）")
+    if totals[0] <= 0:
+        raise ValueError("同堂老师在 scope 内尚无授课计划，无法捆绑")
+
+
+def _c_same_slot(row: dict, settings: dict) -> list[ir.Effect]:
+    if not row.get("hard", 1):
+        return []
+    ids = _teacher_ids_from_row(row)
+    scope = _scope_from_row(row, settings)
+    return [ir.SameSlot(frozenset(ids), scope)]
+
+
+def _v_mutex(conn: sqlite3.Connection, row: dict) -> None:
+    ids = _teacher_ids_from_row(row)
+    if len(ids) < 2:
+        raise ValueError("teachers_mutex 至少需要 2 位老师（payload.teacher_ids）")
+    for tid in ids:
+        _need_entity(conn, "teachers", tid, "老师", row["type"])
+    s = db.get_settings(conn)
+    scope = _scope_from_row(row, s)
+    for pid in scope.plan_ids or ():
+        _need_entity(conn, "plans", pid, "授课计划", row["type"])
+    for cid in scope.course_ids or ():
+        _need_entity(conn, "courses", cid, "课程", row["type"])
+    for cid in scope.class_ids or ():
+        _need_entity(conn, "classes", cid, "班级", row["type"])
+
+
+def _c_mutex(row: dict, settings: dict) -> list[ir.Effect]:
+    if not row.get("hard", 1):
+        return []
+    ids = _teacher_ids_from_row(row)
+    scope = _scope_from_row(row, settings)
+    return [ir.MutexTeachers(frozenset(ids), scope)]
+
+
 # ----- validate / compile per type -----
 
 def _v_teacher_unavailable(conn: sqlite3.Connection, row: dict) -> None:
@@ -177,52 +276,6 @@ def _c_teacher_max(row: dict, settings: dict) -> list[ir.Effect]:
     return [ir.CapTeacherDay(int(row["teacher_id"]), int(row["value"]))]
 
 
-def _v_same_slot(conn: sqlite3.Connection, row: dict) -> None:
-    ids = _teacher_ids_from_row(row)
-    if len(ids) < 2:
-        raise ValueError("teachers_same_slot 至少需要 2 位老师（payload.teacher_ids）")
-    for tid in ids:
-        _need_entity(conn, "teachers", tid, "老师", row["type"])
-    # 同堂要求相关 plan 的周课时一致：取每位老师全部 plan 的 weekly_count 之和
-    totals = []
-    for tid in ids:
-        r = db.row(
-            conn,
-            "SELECT COALESCE(SUM(weekly_count), 0) AS n FROM plans WHERE teacher_id = ?",
-            (tid,),
-        )
-        totals.append(int(r["n"]) if r else 0)
-    if len(set(totals)) > 1:
-        raise ValueError(
-            "同堂老师的周课时总和必须相同（当前："
-            + ", ".join(f"id={a}:{b}" for a, b in zip(ids, totals))
-            + "）")
-    if totals[0] <= 0:
-        raise ValueError("同堂老师尚无授课计划，无法捆绑")
-
-
-def _c_same_slot(row: dict, settings: dict) -> list[ir.Effect]:
-    if not row.get("hard", 1):
-        return []
-    ids = _teacher_ids_from_row(row)
-    return [ir.SameSlot(frozenset(ids))]
-
-
-def _v_mutex(conn: sqlite3.Connection, row: dict) -> None:
-    ids = _teacher_ids_from_row(row)
-    if len(ids) < 2:
-        raise ValueError("teachers_mutex 至少需要 2 位老师（payload.teacher_ids）")
-    for tid in ids:
-        _need_entity(conn, "teachers", tid, "老师", row["type"])
-
-
-def _c_mutex(row: dict, settings: dict) -> list[ir.Effect]:
-    if not row.get("hard", 1):
-        return []
-    ids = _teacher_ids_from_row(row)
-    return [ir.MutexTeachers(frozenset(ids))]
-
-
 TYPES: dict[str, ConstraintType] = {
     "teacher_unavailable": ConstraintType(
         type="teacher_unavailable", label="老师不可用时段",
@@ -275,20 +328,26 @@ TYPES: dict[str, ConstraintType] = {
     ),
     "teachers_same_slot": ConstraintType(
         type="teachers_same_slot", label="老师同堂（占用格相同）",
-        fields=("payload.teacher_ids",),
+        fields=("payload.teacher_ids", "payload.course_ids", "payload.class_ids",
+                "payload.plan_ids", "day", "period_start", "period_end"),
         llm_fragment=(
-            '同堂：{"type":"teachers_same_slot","teachers":["张建国","李秀兰"],"note":"原文"}'
-            '（组内周课时总和须相同；占用 (day,period) 集合必须相等）'
+            '同堂：{"type":"teachers_same_slot","teachers":["张建国","李秀兰"],'
+            '"courses":["三年级·音乐"],"note":"原文"}'
+            '（可选 courses/classes/plan_ids 与 day+节次窗作 scope；全省略=整周全部课；'
+            'scope 内周课时合计须相同；占用格集合在 scope 内相等）'
         ),
         validate=_v_same_slot, compile=_c_same_slot,
         inv_ids=("INV-14",),
     ),
     "teachers_mutex": ConstraintType(
         type="teachers_mutex", label="老师互斥（不能同时上课）",
-        fields=("payload.teacher_ids",),
+        fields=("payload.teacher_ids", "payload.course_ids", "payload.class_ids",
+                "payload.plan_ids", "day", "period_start", "period_end"),
         llm_fragment=(
-            '互斥：{"type":"teachers_mutex","teachers":["王志强","赵敏"],"note":"原文"}'
-            '（组内任意两人不得同格）'
+            '互斥：{"type":"teachers_mutex","teachers":["王志强","赵敏"],'
+            '"day":null,"period_start":1,"period_end":4,"note":"原文"}'
+            '（可选 courses/classes/plan_ids 与时段窗作 scope；全省略=整周全部课；'
+            '仅在 scope 内不得同格）'
         ),
         validate=_v_mutex, compile=_c_mutex,
         inv_ids=("INV-13",),

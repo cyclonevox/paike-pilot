@@ -132,3 +132,17 @@ def test_settings_update_and_summary(client):
     # 上午节数不能大于每天节数
     r = client.put("/api/settings", json={"morning_periods": 99})
     assert r.status_code in (400, 422)
+
+
+def test_concurrent_reads_no_sqlite_thread_error(client):
+    """对话 onShow 会并行打 summary+constraints；sync get_db 跨线程 close 不得 500。"""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    def hit(path: str) -> int:
+        return client.get(path).status_code
+
+    paths = ["/api/meta/summary", "/api/constraints"] * 20
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futs = [pool.submit(hit, p) for p in paths]
+        codes = [f.result() for f in as_completed(futs)]
+    assert all(c == 200 for c in codes), codes

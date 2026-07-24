@@ -28,7 +28,8 @@
 				<view class="picker">{{ labelOf(courses, form.course_id) || '选择课程' }} ▾</view>
 			</picker>
 
-			<template v-if="needTime">
+			<template v-if="needTime || needTimeOptional">
+				<view v-if="needTimeOptional" class="group-label">时段范围（可选，不填=全课表）</view>
 				<picker :range="dayOptions" @change="(e) => (form.day = dayValues[e.detail.value])">
 					<view class="picker">{{ form.day ? '周' + '一二三四五六日'[form.day - 1] : (form.type === 'plan_fixed' ? '选择星期' : '每天') }} ▾</view>
 				</picker>
@@ -101,6 +102,7 @@ const needTeacherGroup = computed(() => ['teachers_same_slot', 'teachers_mutex']
 const needClass = computed(() => ['class_unavailable', 'plan_fixed', 'course_unavailable'].includes(form.value.type))
 const needCourse = computed(() => ['plan_fixed', 'course_unavailable'].includes(form.value.type))
 const needTime = computed(() => !['teacher_max_per_day', 'teachers_same_slot', 'teachers_mutex'].includes(form.value.type))
+const needTimeOptional = computed(() => ['teachers_same_slot', 'teachers_mutex'].includes(form.value.type))
 const classRequired = computed(() => form.value.type !== 'course_unavailable')
 
 const canAdd = computed(() => {
