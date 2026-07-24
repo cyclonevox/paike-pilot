@@ -9,6 +9,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "server"))
 
 from app.main import create_app  # noqa: E402
+
 from harness import fixtures  # noqa: E402
 
 

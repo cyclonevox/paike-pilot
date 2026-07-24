@@ -144,7 +144,6 @@ def _normalize(raw: dict, context: dict) -> dict:
     short_hits: dict[str, list[int]] = {}
     for c in context["courses"]:
         short_hits.setdefault(c["name"], []).append(c["id"])
-    days = int(context["settings"]["days_per_week"])
     periods = int(context["settings"]["periods_per_day"])
     ok = True
 

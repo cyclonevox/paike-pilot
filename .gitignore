@@ -7,3 +7,6 @@ __pycache__/
 node_modules/
 app/dist/
 app/unpackage/
+artifacts/
+.pytest_cache/
+.ruff_cache/

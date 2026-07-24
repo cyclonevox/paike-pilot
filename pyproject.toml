@@ -1,0 +1,14 @@
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+extend-exclude = [".tools", "server/.venv", "app/node_modules", "app/dist"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W"]
+ignore = [
+  "E501",  # 行宽交给格式化/人工；中文提示句较长
+]
+
+[tool.ruff.lint.per-file-ignores]
+"server/tests/*" = ["E402"]
+"harness/*" = ["E402"]

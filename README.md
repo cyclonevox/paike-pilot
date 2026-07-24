@@ -12,20 +12,22 @@ AI 辅助排课系统：录入老师 / 班级 / 课程 / 授课计划 → 用自
 ```bash
 # 0. 首次准备工具链（已随项目预置在 .tools/ 与 server/.venv/；若重建见文末）
 export PATH="$PWD/.tools/node/bin:$PATH"
+make setup
 
 # 1. 大模型凭据：本机已登录 OpenCode（Zen 优先，否则 Go）则【零配置】，自动复用其 Key
 #    （端点 opencode.ai/zen/v1，默认模型 deepseek-v4-flash-free）。
 #    无 OpenCode 时：cp server/.env.example server/.env 并填入 DEEPSEEK_API_KEY
 
-# 2. 启动后端（http://localhost:8000，接口文档 /docs）
-server/.venv/bin/python server/run.py
+# 2a. 开发模式
+server/.venv/bin/python server/run.py   # 后端 :8000
+cd app && npm run dev:h5                # H5（/api 已 vite 反代）
 
-# 3. 启动前端 H5 开发预览（浏览器打开手机模式即可体验）
-cd app && npm run dev:h5
+# 2b. 或 Docker 一键
+make docker-up                          # H5 :8080 + API :8000
 ```
 
-手机/小程序体验：把后端跑在电脑 A 上，前端「设置」页填 `http://<电脑A的局域网IP>:8000`，
-点【测试连接】可看到当前大模型提供方与模型名。
+手机体验：浏览器打开 `http://<电脑局域网IP>:8080`（Docker）或 `:5173`（vite）；
+H5 默认同源 `/api`，设置页一般可留空。小程序/App 再填 `http://<IP>:8000`。
 
 ## 使用流程
 
@@ -35,33 +37,38 @@ cd app && npm run dev:h5
 3. **课表**：点【重新排课】生成；按班级/按老师查看；排不上的课时会明确列出原因。
 4. **导出**：课表页【导出】下载 xlsx（每班一张表 + 教师总表），可转发微信群。
 
-## 编译微信小程序 / App
+## 质量保证与打包
+
+```bash
+make lint && make test      # 本地 lint + 测试（对齐 CI）
+make acceptance             # 完整验收
+make build-h5               # H5 静态包
+make build-apk              # debug APK（Docker / H5 壳）
+```
+
+CI（GitHub Actions，仓库为 **private**）：push/PR 跑 lint、pytest、H5 build、Docker build；
+手动触发 `Build APK` 上传 debug APK。部署细节见 [`docs/DEPLOY.md`](docs/DEPLOY.md)。
+
+## 编译微信小程序 / 原生 App
 
 ```bash
 cd app
 npm run build:mp-weixin   # 生成 dist/build/mp-weixin，用微信开发者工具导入
-npm run build:app         # App（需 HBuilderX 云打包，见 uni-app 文档）
+make build-app            # App 资源 → HBuilderX 云打包（正式包）
 ```
-
-## 质量保证（防走偏 harness）
-
-```bash
-harness/run_acceptance.sh   # 一键验收：pytest(L1-L4) + 课表独立校验 + 前端冒烟
-```
-
-- `docs/ARCHITECTURE.md`：架构唯一权威来源
-- `docs/ACCEPTANCE.md`：验收标准、课表不变量 INV-1..10、测试规则
-- `AGENTS.md`：AI 代理开发守则
-- `harness/verify_timetable.py`：独立课表校验器（可单独校验当前库：`python harness/verify_timetable.py`）
 
 ## 目录结构
 
 ```
 paike-pilot/
-├── docs/            # 架构与验收文档
+├── docs/            # 架构、验收、部署文档
+├── docker/          # API / H5 / APK 镜像
+├── .github/         # CI / APK Actions
 ├── harness/         # 防走偏设施（校验器/测试数据/验收脚本）
-├── server/          # FastAPI 后端（app/ 源码、tests/ 测试、data/ SQLite 库）
-└── app/             # uni-app 前端（src/pages 页面、src/api 接口封装）
+├── server/          # FastAPI 后端
+├── app/             # uni-app 前端
+├── Makefile         # 本地常用入口
+└── docker-compose.yml
 ```
 
 ## 重建工具链（可选）

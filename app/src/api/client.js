@@ -1,14 +1,26 @@
 // 后端 API 封装。所有 /api 路径集中在本文件，
 // harness/check_frontend.sh 会把这些路径与后端路由契约比对（防前后端漂移）。
 const BASE_KEY = 'paike_base_url'
+// H5：默认同源（开发 vite 反代 / CI nginx 反代）；小程序/App 默认本机后端
+// #ifdef H5
+const DEFAULT_BASE = ''
+// #endif
+// #ifndef H5
 const DEFAULT_BASE = 'http://localhost:8000'
+// #endif
 
 export function getBase() {
-	return uni.getStorageSync(BASE_KEY) || DEFAULT_BASE
+	const saved = uni.getStorageSync(BASE_KEY)
+	if (typeof saved === 'string' && saved.trim()) {
+		return saved.replace(/\/+$/, '')
+	}
+	return DEFAULT_BASE
 }
 
 export function setBase(url) {
-	uni.setStorageSync(BASE_KEY, (url || '').replace(/\/+$/, ''))
+	const cleaned = (url || '').replace(/\/+$/, '')
+	if (cleaned) uni.setStorageSync(BASE_KEY, cleaned)
+	else uni.removeStorageSync(BASE_KEY)
 }
 
 function req(method, path, data) {

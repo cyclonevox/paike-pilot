@@ -24,9 +24,12 @@ LLM（DeepSeek）只把自然语言翻译成结构化约束，**排课由确定�
 
 ## 常用命令
 ```bash
-export PATH="$PWD/.tools/node/bin:$PATH"   # node/npm
+make setup                                 # 依赖（含 ruff）
+make lint && make test                     # 与 CI 对齐的本地门禁
+make acceptance                            # 一键验收（含前端冒烟）
+make docker-up                             # API :8000 + H5 :8080
+export PATH="$PWD/.tools/node/bin:$PATH"   # 仅用裸命令时需要
 server/.venv/bin/python server/run.py      # 起后端 :8000
-server/.venv/bin/python -m pytest server/tests harness -q   # 后端测试
-harness/verify_timetable.py                # 校验当前库中的课表
-harness/run_acceptance.sh                  # 一键验收
 ```
+
+详见 `docs/DEPLOY.md`（Docker / APK / Actions）。

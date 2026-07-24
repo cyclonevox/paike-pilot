@@ -17,7 +17,9 @@ from dotenv import load_dotenv
 BASE_DIR = Path(__file__).resolve().parent.parent  # server/
 load_dotenv(BASE_DIR / ".env")
 
-DATA_DIR = BASE_DIR / "data"
+# 容器可把 SQLite 挂到 /data；开发默认 server/data/
+_data = os.getenv("PAIKE_DATA_DIR", "").strip()
+DATA_DIR = Path(_data) if _data else (BASE_DIR / "data")
 DATA_DIR.mkdir(exist_ok=True)
 DB_PATH = DATA_DIR / "paike.db"
 

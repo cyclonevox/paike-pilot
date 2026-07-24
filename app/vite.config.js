@@ -5,4 +5,21 @@ export default defineConfig({
   plugins: [
     uni(),
   ],
+  server: {
+    // H5 开发默认同源 /api → 本机后端，手机局域网访问 vite 时也可用
+    proxy: {
+      '/api': {
+        target: 'http://127.0.0.1:8000',
+        changeOrigin: true,
+      },
+      '/docs': {
+        target: 'http://127.0.0.1:8000',
+        changeOrigin: true,
+      },
+      '/openapi.json': {
+        target: 'http://127.0.0.1:8000',
+        changeOrigin: true,
+      },
+    },
+  },
 })

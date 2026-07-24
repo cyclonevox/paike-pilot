@@ -2,13 +2,13 @@
 	<view class="page">
 		<view class="card">
 			<view class="card-title">后端服务</view>
-			<input v-model="base" class="input" placeholder="http://192.168.x.x:8000" />
+			<input v-model="base" class="input" placeholder="留空=同源 /api；或 http://192.168.x.x:8000" />
 			<view class="btn-row">
 				<button class="btn primary small" @click="saveBase">保存地址</button>
 				<button class="btn small" @click="check">测试连接</button>
 			</view>
 			<view class="status" :class="statusOk ? 'ok' : ''">{{ status }}</view>
-			<view class="tip">手机/小程序使用时，填运行后端那台电脑的局域网 IP。大模型凭据：本机已登录 OpenCode（Zen/Go）会自动复用，默认 deepseek-v4-flash-free；也可在后端 server/.env 显式配置。Key 只存后端，不会暴露到前端。</view>
+			<view class="tip">H5（含 Docker 的 :8080）默认同源 /api，一般留空即可。小程序/App 或直连后端时填 `http://局域网IP:8000`。大模型凭据在后端（OpenCode Zen/Go 或 server/.env），不会暴露到前端。</view>
 		</view>
 
 		<view class="card">
