@@ -1,0 +1,9 @@
+.tools/
+server/.venv/
+server/data/
+server/.env
+__pycache__/
+*.pyc
+node_modules/
+app/dist/
+app/unpackage/

@@ -1,0 +1,30 @@
+{
+	"pages": [
+		{ "path": "pages/schedule/index", "style": { "navigationBarTitleText": "课表" } },
+		{ "path": "pages/chat/index", "style": { "navigationBarTitleText": "对话排课" } },
+		{ "path": "pages/data/index", "style": { "navigationBarTitleText": "数据管理" } },
+		{ "path": "pages/settings/index", "style": { "navigationBarTitleText": "设置" } },
+		{ "path": "pages/data/teachers", "style": { "navigationBarTitleText": "老师管理" } },
+		{ "path": "pages/data/classes", "style": { "navigationBarTitleText": "班级管理" } },
+		{ "path": "pages/data/courses", "style": { "navigationBarTitleText": "课程管理" } },
+		{ "path": "pages/data/plans", "style": { "navigationBarTitleText": "授课计划" } },
+		{ "path": "pages/data/constraints", "style": { "navigationBarTitleText": "排课约束" } }
+	],
+	"tabBar": {
+		"color": "#7A7E83",
+		"selectedColor": "#2f6fed",
+		"backgroundColor": "#ffffff",
+		"list": [
+			{ "pagePath": "pages/schedule/index", "text": "课表" },
+			{ "pagePath": "pages/chat/index", "text": "对话排课" },
+			{ "pagePath": "pages/data/index", "text": "数据" },
+			{ "pagePath": "pages/settings/index", "text": "设置" }
+		]
+	},
+	"globalStyle": {
+		"navigationBarTextStyle": "black",
+		"navigationBarTitleText": "paike-pilot",
+		"navigationBarBackgroundColor": "#F8F8F8",
+		"backgroundColor": "#F8F8F8"
+	}
+}
