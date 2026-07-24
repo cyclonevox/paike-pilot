@@ -45,8 +45,15 @@ make docker-down
 ### APK 说明
 - **`make build-apk` / Actions「Build APK」**：Cordova 把 H5 打成 **debug APK**，方便装到手机试用。
   设置里后端地址填电脑局域网 `http://IP:8000`（或访问 compose 的 `:8080` 同源）。
+  **触发**：推送 `v*` tag（如 `v0.1.0`）自动打包；也可在 Actions 里手动 Run。
 - **正式上架 / 原生能力**：用 `make build-app` 生成资源后，走 [DCloud HBuilderX 云打包](https://uniapp.dcloud.io/tutorial/app-base.html)。
 
 ## GitHub Actions
 - `CI`：push/PR → lint、pytest、H5 build、Docker 镜像构建（不推送 registry）
-- `Build APK`：手动 `workflow_dispatch` → 上传 debug APK artifact
+- `Build APK`：推送 `v*` tag 或手动 `workflow_dispatch` → 上传 debug APK artifact
+
+```bash
+git tag v0.1.0
+git push origin v0.1.0
+# 然后到 Actions → Build APK → 下载 Artifact
+```

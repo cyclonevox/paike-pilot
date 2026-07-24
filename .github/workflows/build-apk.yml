@@ -1,7 +1,11 @@
 name: Build APK
 
-# 手动触发：打 H5 壳 debug APK（真机可装）。正式 uni-app 云打包见 docs/DEPLOY.md
+# 打 v* tag 或手动触发：打 H5 壳 debug APK（真机可装）。正式 uni-app 云打包见 docs/DEPLOY.md
+# 例：git tag v0.1.0 && git push origin v0.1.0
 on:
+  push:
+    tags:
+      - "v*"
   workflow_dispatch:
 
 jobs:
@@ -11,6 +15,17 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+
+      - name: Resolve version label
+        id: ver
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            echo "label=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            echo "apk=paike-pilot-${GITHUB_REF_NAME}-debug.apk" >> "$GITHUB_OUTPUT"
+          else
+            echo "label=manual" >> "$GITHUB_OUTPUT"
+            echo "apk=paike-pilot-debug.apk" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -29,13 +44,13 @@ jobs:
         run: |
           mkdir -p artifacts
           cid=$(docker create paike-pilot-apk:ci)
-          docker cp "$cid:/out/paike-pilot-debug.apk" artifacts/paike-pilot-debug.apk
+          docker cp "$cid:/out/paike-pilot-debug.apk" "artifacts/${{ steps.ver.outputs.apk }}"
           docker rm "$cid"
           ls -lh artifacts/
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: paike-pilot-debug-apk
-          path: artifacts/paike-pilot-debug.apk
+          name: paike-pilot-${{ steps.ver.outputs.label }}-apk
+          path: artifacts/${{ steps.ver.outputs.apk }}
           if-no-files-found: error
