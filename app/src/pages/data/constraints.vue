@@ -49,7 +49,7 @@
 		<view v-for="c in list" :key="c.id" class="row">
 			<view class="row-main">
 				<text class="name">{{ describeConstraint(c) }}</text>
-				<text class="sub">{{ c.locked ? '已锁定' : '未锁定' }}{{ c.hard ? '' : ' · 软约束' }}{{ c.source === 'chat' ? ' · 来自对话' : '' }}</text>
+				<text class="sub">{{ c.locked ? '已锁定' : '未锁定' }}{{ c.source === 'chat' ? ' · 来自对话' : '' }}</text>
 			</view>
 			<view class="row-actions">
 				<text class="toggle" @click="toggle(c)">{{ c.locked ? '解锁' : '锁定' }}</text>

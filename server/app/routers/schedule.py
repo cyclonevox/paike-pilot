@@ -1,12 +1,10 @@
 """排课：触发求解（追加版本节点）、历史回退与课表查询。"""
 import sqlite3
-import uuid
-from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
-from .. import db, scheduler
+from .. import db, schedule_service
 from ..deps import get_db
 
 router = APIRouter(prefix="/api/schedule", tags=["schedule"])
@@ -32,17 +30,6 @@ class RevertIn(BaseModel):
     run_id: str
 
 
-def _load_names(conn: sqlite3.Connection) -> dict:
-    return {
-        "teachers": {r["id"]: r["name"] for r in db.rows(conn, "SELECT id, name FROM teachers")},
-        "classes": {r["id"]: r["name"] for r in db.rows(conn, "SELECT id, name FROM classes")},
-        "courses": {
-            r["id"]: db.course_label(r)
-            for r in db.rows(conn, "SELECT id, name, grade FROM courses")
-        },
-    }
-
-
 def _unplaced_view(conn: sqlite3.Connection, run_id: str | None) -> list[dict]:
     if not run_id:
         return []
@@ -64,44 +51,22 @@ def _unplaced_view(conn: sqlite3.Connection, run_id: str | None) -> list[dict]:
 @router.post("/run")
 def run(payload: RunIn | None = None, conn: sqlite3.Connection = Depends(get_db)):
     payload = payload or RunIn()
-    plans = db.rows(conn, "SELECT * FROM plans")
-    constraints = db.rows(conn, "SELECT * FROM constraints WHERE locked = 1")
-    settings = db.get_settings(conn)
-    names = _load_names(conn)
-
-    try:
-        result = scheduler.solve(plans, constraints, settings,
-                                 seed=payload.seed,
-                                 max_backtracks=payload.max_backtracks,
-                                 names=names)
-    except scheduler.FixedConflictError as e:
-        raise HTTPException(409, f"固定课冲突：{e}") from e
-
-    run_id = datetime.now().strftime("%Y%m%d%H%M%S") + "-" + uuid.uuid4().hex[:6]
-    # 追加新版本节点（保留历史，不整表删除）
-    for e in result["placements"]:
-        conn.execute(
-            "INSERT INTO timetable(run_id, class_id, course_id, teacher_id, plan_id, day, period)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (run_id, e["class_id"], e["course_id"], e["teacher_id"],
-             e["plan_id"], e["day"], e["period"]))
-    for u in result["unplaced"]:
-        conn.execute(
-            "INSERT INTO unplaced(run_id, plan_id, missing, reason) VALUES (?, ?, ?, ?)",
-            (run_id, u["plan_id"], u["missing"], u["reason"]))
-
-    unplaced_count = sum(u["missing"] for u in result["unplaced"])
-    db.record_schedule_run(
-        conn, run_id,
-        placed=len(result["placements"]),
-        unplaced_count=unplaced_count,
-        seed=payload.seed,
-    )
-
+    out = schedule_service.run_schedule(
+        conn, seed=payload.seed, max_backtracks=payload.max_backtracks, persist=True)
+    if out["status"] == "fixed_conflict":
+        raise HTTPException(409, f"固定课冲突：{out.get('error', '')}")
+    if out["status"] == "hard_infeasible":
+        raise HTTPException(
+            422,
+            "排课结果违反硬约束，未切换当前课表："
+            + "; ".join((out.get("verify") or {}).get("violations") or ["unknown"]),
+        )
+    run_id = out["run_id"]
     return {
+        "status": out["status"],
         "run_id": run_id,
-        "placed": len(result["placements"]),
-        "unplaced_count": unplaced_count,
+        "placed": out["placed"],
+        "unplaced_count": out["unplaced_count"],
         "unplaced": _unplaced_view(conn, run_id),
     }
 

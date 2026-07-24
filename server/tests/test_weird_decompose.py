@@ -17,7 +17,8 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "server"))
 
 from app import config, constraint_catalog, llm  # noqa: E402
-from harness import verify_timetable, weird_scenarios as weird  # noqa: E402
+from harness import verify_timetable  # noqa: E402
+from harness import weird_scenarios as weird
 from harness.weird_scenarios import WeirdScenario  # noqa: E402
 
 ALLOWED_TYPES = frozenset(constraint_catalog.type_names())

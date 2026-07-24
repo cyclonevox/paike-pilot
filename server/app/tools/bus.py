@@ -1,21 +1,36 @@
 """工具总线：统一 {name, args} → {ok, draft|result, error}。
 
 写操作默认返回 draft（需人确认后再 commit）；读与求解可直接 result。
+plan 阶段 run_schedule 为 dry_run（不写库）；commit 才落库。
 """
 from __future__ import annotations
 
 import json
 import sqlite3
-import uuid
-from datetime import datetime
 from typing import Any, Callable
 
-from .. import constraint_catalog, db, entity_catalog, scheduler
+from .. import constraint_catalog, db, entity_catalog
 
 Handler = Callable[..., dict]
 
 
 _HANDLERS: dict[str, Handler] = {}
+
+# commit 批次内：先实体、再计划、再约束、最后排课（同批可按名挂计划）
+_COMMIT_ORDER = {
+    "upsert_teacher": 10,
+    "upsert_class": 20,
+    "upsert_course": 30,
+    "upsert_plan": 40,
+    "upsert_constraint": 50,
+    "delete_constraint": 60,
+    "delete_plan": 70,
+    "delete_course": 80,
+    "delete_class": 90,
+    "delete_teacher": 100,
+    "revert_schedule": 110,
+    "run_schedule": 120,
+}
 
 
 def tool(name: str):
@@ -49,6 +64,17 @@ def invoke(
         return {"ok": False, "error": f"{type(e).__name__}: {e}"}
 
 
+def _ordered_calls(calls: list[dict], *, commit: bool) -> list[dict]:
+    if not commit:
+        return list(calls)
+    indexed = list(enumerate(calls))
+    indexed.sort(key=lambda pair: (
+        _COMMIT_ORDER.get((pair[1] or {}).get("name") or "", 50),
+        pair[0],
+    ))
+    return [c for _, c in indexed]
+
+
 def invoke_many(
     conn: sqlite3.Connection,
     calls: list[dict],
@@ -56,7 +82,7 @@ def invoke_many(
     commit: bool = False,
 ) -> list[dict]:
     out = []
-    for c in calls:
+    for c in _ordered_calls(calls, commit=commit):
         name = (c or {}).get("name") or ""
         args = (c or {}).get("args") or {}
         out.append({"name": name, **invoke(conn, name, args, commit=commit)})
@@ -204,11 +230,45 @@ def upsert_course(conn: sqlite3.Connection, args: dict, *, commit: bool = False)
     return _upsert_entity("course", "upsert_course", conn, args, commit=commit)
 
 
+def _resolve_plan_name_args(conn: sqlite3.Connection, args: dict) -> dict:
+    """commit 时按 class/course/teacher 名字解析 id（支持同批先 upsert 实体）。"""
+    a = dict(args)
+    if a.get("class_id") is None and a.get("class"):
+        name = str(a.pop("class")).strip()
+        row = db.row(conn, "SELECT id FROM classes WHERE name = ?", (name,))
+        if not row:
+            raise ValueError(f"找不到班级「{name}」")
+        a["class_id"] = row["id"]
+    elif "class" in a:
+        a.pop("class", None)
+
+    if a.get("course_id") is None and a.get("course"):
+        label = str(a.pop("course")).strip()
+        courses = db.rows(conn, "SELECT id, name, grade FROM courses")
+        hits = [c for c in courses if db.course_label(c) == label or c["name"] == label]
+        if len(hits) != 1:
+            raise ValueError(f"课程「{label}」无法唯一匹配")
+        a["course_id"] = hits[0]["id"]
+    elif "course" in a:
+        a.pop("course", None)
+
+    if a.get("teacher_id") is None and a.get("teacher"):
+        name = str(a.pop("teacher")).strip()
+        row = db.row(conn, "SELECT id FROM teachers WHERE name = ?", (name,))
+        if not row:
+            raise ValueError(f"找不到老师「{name}」")
+        a["teacher_id"] = row["id"]
+    elif "teacher" in a:
+        a.pop("teacher", None)
+    return a
+
+
 @tool("upsert_plan")
 def upsert_plan(conn: sqlite3.Connection, args: dict, *, commit: bool = False) -> dict:
     clean_args = {k: v for k, v in args.items() if v is not None}
     if not commit:
         return _draft("upsert_plan", clean_args)
+    clean_args = _resolve_plan_name_args(conn, clean_args)
     item_id = clean_args.get("id")
     row = entity_catalog.prepare_row("plan", clean_args)
     entity_catalog.validate_entity(conn, "plan", row)
@@ -282,50 +342,29 @@ def delete_constraint(conn: sqlite3.Connection, args: dict, *, commit: bool = Fa
 
 @tool("run_schedule")
 def run_schedule(conn: sqlite3.Connection, args: dict, *, commit: bool = False) -> dict:
-    """求解并落库。求解本身即执行；plan 阶段也允许直接跑（返回 result）。"""
+    """求解；commit=False 仅预览不写库，commit=True 经双校验后门禁落库。"""
+    from .. import schedule_service
+
     seed = int(args.get("seed", 42))
     max_bt = int(args.get("max_backtracks", 5000))
-    plans = db.rows(conn, "SELECT * FROM plans")
-    constraints = db.rows(conn, "SELECT * FROM constraints WHERE locked = 1")
-    settings = db.get_settings(conn)
-    names = {
-        "teachers": {r["id"]: r["name"] for r in db.rows(conn, "SELECT id, name FROM teachers")},
-        "classes": {r["id"]: r["name"] for r in db.rows(conn, "SELECT id, name FROM classes")},
-        "courses": {
-            r["id"]: db.course_label(r)
-            for r in db.rows(conn, "SELECT id, name, grade FROM courses")
-        },
-    }
-    try:
-        result = scheduler.solve(
-            plans, constraints, settings,
-            seed=seed, max_backtracks=max_bt, names=names)
-    except scheduler.FixedConflictError as e:
-        return {"ok": False, "error": f"固定课冲突：{e}"}
-
-    run_id = datetime.now().strftime("%Y%m%d%H%M%S") + "-" + uuid.uuid4().hex[:6]
-    for e in result["placements"]:
-        conn.execute(
-            "INSERT INTO timetable(run_id, class_id, course_id, teacher_id, plan_id, day, period)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (run_id, e["class_id"], e["course_id"], e["teacher_id"],
-             e["plan_id"], e["day"], e["period"]))
-    for u in result["unplaced"]:
-        conn.execute(
-            "INSERT INTO unplaced(run_id, plan_id, missing, reason) VALUES (?, ?, ?, ?)",
-            (run_id, u["plan_id"], u["missing"], u["reason"]))
-    unplaced_count = sum(u["missing"] for u in result["unplaced"])
-    db.record_schedule_run(
-        conn, run_id,
-        placed=len(result["placements"]),
-        unplaced_count=unplaced_count,
-        seed=seed,
-    )
+    out = schedule_service.run_schedule(
+        conn, seed=seed, max_backtracks=max_bt, persist=bool(commit))
+    if out["status"] == "fixed_conflict":
+        return {"ok": False, "error": f"固定课冲突：{out.get('error', '')}"}
+    if out["status"] == "hard_infeasible":
+        return {
+            "ok": False,
+            "error": "硬约束不满足："
+            + "; ".join((out.get("verify") or {}).get("violations") or []),
+            "result": out,
+        }
     return {"ok": True, "result": {
-        "run_id": run_id,
-        "placed": len(result["placements"]),
-        "unplaced_count": unplaced_count,
-        "unplaced": result["unplaced"],
+        "status": out["status"],
+        "run_id": out.get("run_id"),
+        "placed": out.get("placed", len(out.get("placements") or [])),
+        "unplaced_count": out.get("unplaced_count", 0),
+        "unplaced": out.get("unplaced") or [],
+        "preview": not commit,
     }}
 
 

@@ -3,14 +3,13 @@ import json
 import sys
 from pathlib import Path
 
-import pytest
-
 ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "server"))
 
-from app import entity_catalog, llm, llm_skills  # noqa: E402
 from app.tools import bus  # noqa: E402
+
+from app import entity_catalog, llm, llm_skills  # noqa: E402
 
 
 def test_entity_catalog_schema(client):
@@ -131,9 +130,64 @@ def test_known_tools_include_entities():
     assert {"upsert_teacher", "upsert_plan", "delete_class"}.issubset(names)
 
 
+def test_commit_class_and_plan_by_name_one_shot(client, seeded):
+    """同批 upsert_class + upsert_plan（按名）一轮成功。"""
+    math_label = next(
+        c["label"] for c in client.get("/api/courses").json() if "数学" in c["label"])
+    teacher = next(iter(seeded["teachers"]))
+    r = client.post("/api/tools/commit", json={"drafts": [
+        {"name": "upsert_class", "args": {"name": "三年级8班", "grade": "三年级"}},
+        {"name": "upsert_plan", "args": {
+            "class": "三年级8班",
+            "course": math_label,
+            "teacher": teacher,
+            "weekly_count": 2,
+        }},
+    ]})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["ok"], body
+    plans = client.get("/api/plans").json()
+    classes = {c["name"]: c["id"] for c in client.get("/api/classes").json()}
+    assert any(
+        p["class_id"] == classes["三年级8班"] and p["weekly_count"] == 2
+        for p in plans
+    )
+
+
+def test_run_schedule_plan_is_dry_run(client, seeded):
+    """tools/plan 的 run_schedule 不写库。"""
+    before = client.get("/api/schedule/runs").json()
+    n0 = len(before) if isinstance(before, list) else len(before.get("runs") or before)
+    r = client.post("/api/tools/plan", json={
+        "calls": [{"name": "run_schedule", "args": {"seed": 1}}],
+    }).json()
+    assert r["ok"]
+    res = r["results"][0]
+    assert res["ok"]
+    assert res["result"].get("preview") is True
+    assert res["result"].get("run_id") is None
+    after = client.get("/api/schedule/runs").json()
+    n1 = len(after) if isinstance(after, list) else len(after.get("runs") or after)
+    assert n1 == n0
+
+
+def test_reject_soft_constraint(client, seeded):
+    tid = next(iter(seeded["teachers"].values()))
+    r = client.post("/api/constraints", json={
+        "type": "teacher_max_per_day",
+        "teacher_id": tid,
+        "value": 2,
+        "hard": 0,
+        "locked": 1,
+    })
+    assert r.status_code in (400, 422)
+
+
 def test_e2e_dialogue_create_plan_then_schedule(client, seeded, monkeypatch):
     """对话建班/课/计划 → commit → 排课 → verify。"""
     import sqlite3
+
     from harness import verify_timetable
 
     reply = {

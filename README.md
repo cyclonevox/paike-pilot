@@ -46,7 +46,7 @@ make build-h5               # H5 静态包
 make build-apk              # debug APK（Docker / H5 壳）
 ```
 
-CI（GitHub Actions，仓库为 **private**）：push/PR 跑 lint、pytest、H5 build、Docker build；
+CI（GitHub Actions）：push/PR 跑 lint、pytest、H5 build、Docker build；
 手动触发 `Build APK` 上传 debug APK。部署细节见 [`docs/DEPLOY.md`](docs/DEPLOY.md)。
 
 ## 编译微信小程序 / 原生 App

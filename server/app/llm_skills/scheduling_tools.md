@@ -80,4 +80,4 @@
 - 读：list_entities / list_constraints / get_schedule / list_runs
 - 写约束：upsert_constraint、delete_constraint（需确认）
 - 写主数据：upsert_teacher|class|course|plan、delete_*（需确认）
-- 执行：run_schedule（求解落库）、revert_schedule（需确认）
+- 执行：run_schedule（确认后才落库；plan 阶段仅预览）、revert_schedule（需确认）

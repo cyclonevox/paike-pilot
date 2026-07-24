@@ -85,7 +85,8 @@ CREATE TABLE IF NOT EXISTS schedule_runs (
   unplaced_count INTEGER NOT NULL,
   seed INTEGER,
   note TEXT,
-  is_current INTEGER NOT NULL DEFAULT 0
+  is_current INTEGER NOT NULL DEFAULT 0,
+  snapshot TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_timetable_run ON timetable(run_id);
 CREATE INDEX IF NOT EXISTS idx_unplaced_run ON unplaced(run_id);
@@ -124,6 +125,7 @@ def init_db(db_path: Path | None = None) -> None:
         _migrate_constraints_course_unavailable(conn)
         _migrate_constraints_ir_types(conn)
         _migrate_schedule_runs(conn)
+        _migrate_schedule_run_snapshot(conn)
         for k, v in DEFAULT_SETTINGS.items():
             conn.execute(
                 "INSERT OR IGNORE INTO settings(key, value) VALUES (?, ?)",
@@ -141,7 +143,8 @@ def _migrate_schedule_runs(conn: sqlite3.Connection) -> None:
           unplaced_count INTEGER NOT NULL,
           seed INTEGER,
           note TEXT,
-          is_current INTEGER NOT NULL DEFAULT 0
+          is_current INTEGER NOT NULL DEFAULT 0,
+          snapshot TEXT
         )
     """)
     conn.execute(
@@ -179,6 +182,13 @@ def _migrate_schedule_runs(conn: sqlite3.Connection) -> None:
         " VALUES (?, COALESCE(?, datetime('now', 'localtime')), ?, ?, 1)",
         (run_id, created, placed, int(unplaced_count)),
     )
+
+
+def _migrate_schedule_run_snapshot(conn: sqlite3.Connection) -> None:
+    """为 schedule_runs 增加输入快照列（审计用，不保证 bit-identical 重放）。"""
+    cols = _table_columns(conn, "schedule_runs")
+    if "snapshot" not in cols:
+        conn.execute("ALTER TABLE schedule_runs ADD COLUMN snapshot TEXT")
 
 
 def get_current_run_id(conn: sqlite3.Connection) -> str | None:

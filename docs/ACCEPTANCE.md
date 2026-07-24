@@ -29,7 +29,7 @@
 | INV-5 | 无违反 locked 的 teacher_unavailable 硬约束的排课 | FAIL |
 | INV-6 | 无违反 locked 的 class_unavailable 硬约束的排课 | FAIL |
 | INV-7 | 每条 plan_fixed 硬约束：该班该课程在指定 (day,period) 恰有一节 | FAIL |
-| INV-8 | 无违反 teacher_max_per_day 硬约束（老师日课时 ≤ value） | FAIL |
+| INV-8 | 无违反 teacher_max_per_day 硬约束（老师日课时 ≤ value；**多条同老师取 min**） | FAIL |
 | INV-9 | 全部排课满足 1≤day≤days_per_week 且 1≤period≤periods_per_day | FAIL |
 | INV-10 | 同班同课程同一天 ≤1 节（除非 weekly_count > days_per_week） | FAIL |
 | INV-11 | 课表行 / 授课计划中，班级与课程双方 grade 均非空时必须相等 | FAIL |
@@ -37,7 +37,8 @@
 | INV-13 | 无违反 locked 的 teachers_mutex：在约束 **scope 内** 组内任意两人不同格；scope 空=整周全部课 | FAIL |
 | INV-14 | 无违反 locked 的 teachers_same_slot：在约束 **scope 内** 组内占用格集合相等；scope 空=整周全部课；同堂周课时按 scope 内 plan 合计须一致 | FAIL |
 
-软约束（hard=0）不列入 FAIL，但 `verify` 输出违反数作为 WARN 供观察。
+软约束（hard=0）：**本期关闭入口**（validate 拒绝新写入）；旧行 compile 为空、不参与排课。
+历史 WARN 路径保留兼容，不作为产品能力。
 
 ---
 
@@ -48,12 +49,29 @@
 | 规则 | 说明 |
 |---|---|
 | 独立校验 | `harness/verify_effects.py` 校验 placements 是否满足 IR effects；**禁止 import `app.scheduler`** |
-| active | registry 中 `status=active` 的 Effect 必须有金标，且 `compile→solve→verify_effects` 全绿 |
+| active | registry 中 `status=active` 的 Effect 必须有金标（satisfiable + violate；SameSlot 另需 unsat），且 `compile→normalize→solve→verify_effects` 全绿 |
 | planned | 仅登记 + skip/xfail；**不得**对未实现 Effect 假 PASS |
 | 改闭包 | 先改 `PRIMITIVES.md` → registry → 再实现 IR / 校验 / 算法 / INV |
-| meta | `scheduler` / `catalog.compile` 产出的 Effect 类型 ⊆ `registry.active` |
+| meta | `registry.active` IR 类名 == `constraint_ir.Effect` 联合类型集合（双向相等） |
 
 强制入口：`python harness/verify_effects.py --self-test` + `pytest harness/test_primitives.py`（已含于一键验收）。
+
+---
+
+## 2c. 落库门禁与 status
+
+`ScheduleService`（`server/app/schedule_service.py`）是唯一写 current 课表的路径。
+
+| status | 含义 | 可否 is_current |
+|---|---|---|
+| `feasible` | effect+INV 双绿且 unplaced=0 | 是 |
+| `partial` | 双绿且 unplaced>0（合法不完整） | 是 |
+| `hard_infeasible` | effect 或 INV 失败，或求解器硬关系不可修 | **否**（保留旧 current） |
+| `fixed_conflict` | FixLesson 冲突 | 否 |
+| `timeout` | 预算耗尽且无双绿结果（可与 hard_infeasible 同等对待） | 否 |
+
+**current 课表必须 effect+INV 双绿。** `POST /api/tools/plan` 的 `run_schedule` 仅 dry_run（不写库）；
+落库仅 `POST /api/schedule/run` 或 `tools/commit` 且显式包含 `run_schedule`。
 
 ---
 
@@ -68,6 +86,7 @@
 - 两条 plan_fixed 撞同一格 → run 返回 4xx 且说明冲突，不落库。
 - 同 seed 两次求解结果完全一致（确定性）。
 - weekly_count > 可排格数 → 超出部分进 unplaced，INV-4 成立。
+- SameSlot 不可满足 → 不得产出违反 placements 的 current；Cap 多条同老师取 min。
 
 ### L2 API 契约测试（server/tests/test_meta_api.py 等）
 - teachers/classes/courses/plans/constraints 的增删改查往返一致。
@@ -76,7 +95,8 @@
 - settings 修改后在 /meta/summary 可见。
 - 错误响应形状为 `{"detail": str}`。
 - **课表版本**：连续两次 `/schedule/run` 保留两版；`/schedule/revert` 切回后 GET 与旧版一致；超出保留上限（默认 20）裁剪最旧。
-- **工具总线**：`/api/tools/plan` 写操作返回 draft；`/api/tools/commit` 落库；与 catalog 同源。
+- **工具总线**：`/api/tools/plan` 写操作返回 draft；`run_schedule` plan 阶段不写库；`/api/tools/commit` 落库；同批 `upsert_class`+`upsert_plan`（按名）一轮成功。
+- 新写入 `hard=0` → 422/错误；day 越界（> days_per_week）→ 拒绝。
 
 ### L3 LLM 解析测试（server/tests/test_llm.py，全部 mock transport）
 - prompt（Skill，由 catalog 生成）中包含实体清单与 settings（老师名、班级名、days_per_week）。

@@ -10,7 +10,6 @@ from openpyxl.utils import get_column_letter
 
 from .db import get_current_run_id, get_settings, rows
 
-
 THIN = Border(*[Side(style="thin")] * 4)
 CENTER = Alignment(horizontal="center", vertical="center", wrap_text=True)
 HEAD_FILL = PatternFill("solid", fgColor="D9E1F2")

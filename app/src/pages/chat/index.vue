@@ -51,7 +51,7 @@
 				</view>
 				<view v-show="showLocked">
 					<view v-for="c in locked" :key="c.id" class="locked-item">
-						<text class="locked-text">{{ describeConstraint(c) }}{{ c.hard ? '' : '（软）' }}</text>
+						<text class="locked-text">{{ describeConstraint(c) }}</text>
 						<text class="locked-del" @click="removeConstraint(c)">删除</text>
 					</view>
 					<button class="btn primary run" :disabled="running" @click="run">
@@ -410,15 +410,26 @@ async function run() {
 	running.value = true
 	try {
 		const r = await api.runSchedule()
-		messages.value.push({
-			role: 'sys',
-			fromModel: true,
-			text: `排课完成：已排 ${r.placed} 节${r.unplaced_count ? `，${r.unplaced_count} 节未排上（见课表摘要/课表页）` : '，全部排满'}。`,
-		})
+		const status = r.status || 'feasible'
+		if (status === 'partial') {
+			messages.value.push({
+				role: 'sys',
+				fromModel: true,
+				text: `排课部分完成：已排 ${r.placed} 节，${r.unplaced_count} 节未排上（硬约束均满足，见课表摘要）。`,
+			})
+		} else {
+			messages.value.push({
+				role: 'sys',
+				fromModel: true,
+				text: `排课完成：已排 ${r.placed} 节${r.unplaced_count ? `，${r.unplaced_count} 节未排上（见课表摘要/课表页）` : '，全部排满'}。`,
+			})
+		}
 		scrollToEnd()
 		await loadSchedulePanel()
 	} catch (e) {
-		messages.value.push({ role: 'sys', fromModel: true, text: `排课失败：${e.message}` })
+		const msg = e.message || String(e)
+		uni.showToast({ title: msg.includes('硬约束') ? '硬约束无法满足' : '排课失败', icon: 'none' })
+		messages.value.push({ role: 'sys', fromModel: true, text: `排课失败：${msg}` })
 		scrollToEnd()
 	} finally {
 		running.value = false
