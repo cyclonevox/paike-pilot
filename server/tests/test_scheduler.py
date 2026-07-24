@@ -67,6 +67,39 @@ def test_over_capacity_partial_unplaced():
     assert len(r["placements"]) + r["unplaced"][0]["missing"] == 45
 
 
+def test_course_unavailable_blocks_morning():
+    """体育每天上午禁用 → 全部排在下午（5-8节）。"""
+    cons = [{"type": "course_unavailable", "course_id": 1, "class_id": None,
+             "day": None, "period_start": 1, "period_end": 4, "hard": 1}]
+    r = scheduler.solve([_plan(1, n=5)], cons, SETTINGS)
+    assert len(r["placements"]) == 5 and r["unplaced"] == []
+    assert all(e["period"] >= 5 for e in r["placements"])
+
+
+def test_course_unavailable_class_scoped():
+    """仅三年级1班体育禁上午；二年级同课不受影响。"""
+    plans = [_plan(1, cid=1, course=1, tid=1, n=3), _plan(2, cid=2, course=1, tid=2, n=3)]
+    cons = [{"type": "course_unavailable", "course_id": 1, "class_id": 1,
+             "day": None, "period_start": 1, "period_end": 4, "hard": 1}]
+    r = scheduler.solve(plans, cons, SETTINGS)
+    for e in r["placements"]:
+        if e["class_id"] == 1:
+            assert e["period"] >= 5
+    assert sum(1 for e in r["placements"] if e["class_id"] == 1) == 3
+    assert sum(1 for e in r["placements"] if e["class_id"] == 2) == 3
+
+
+def test_course_unavailable_conflicts_with_fixed():
+    cons = [
+        {"type": "course_unavailable", "course_id": 1, "class_id": None,
+         "day": 1, "period_start": 1, "period_end": 1, "hard": 1},
+        {"type": "plan_fixed", "class_id": 1, "course_id": 1, "day": 1,
+         "period_start": 1, "period_end": 1, "hard": 1},
+    ]
+    with pytest.raises(scheduler.FixedConflictError):
+        scheduler.solve([_plan(1, n=1)], cons, SETTINGS)
+
+
 def test_teacher_max_per_day_respected():
     cons = [{"type": "teacher_max_per_day", "teacher_id": 1, "value": 2, "hard": 1}]
     r = scheduler.solve([_plan(1, n=8)], cons, SETTINGS, max_backtracks=20000)

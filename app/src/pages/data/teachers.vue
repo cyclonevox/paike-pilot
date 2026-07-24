@@ -1,10 +1,12 @@
 <template>
 	<view class="page">
-		<view class="form">
-			<input v-model="form.name" class="input" placeholder="老师姓名" />
-			<input v-model="form.subject" class="input" placeholder="备注（可选）" />
-			<button class="btn primary" :disabled="!form.name.trim()" @click="add">添加</button>
-		</view>
+		<DynamicEntityForm
+			v-if="schema"
+			:schema="schema"
+			v-model="form"
+			submit-label="添加"
+			@submit="add"
+		/>
 		<view v-for="t in list" :key="t.id" class="row">
 			<view class="info">
 				<text class="name">{{ t.name }}</text>
@@ -19,10 +21,12 @@
 <script setup>
 import { ref } from 'vue'
 import { onShow } from '@dcloudio/uni-app'
-import { api } from '@/api/client.js'
+import { api, writeViaTool } from '@/api/client.js'
+import DynamicEntityForm from '@/components/DynamicEntityForm.vue'
 
 const list = ref([])
 const form = ref({ name: '', subject: '' })
+const schema = ref(null)
 
 onShow(load)
 
@@ -36,16 +40,29 @@ function teachingText(t) {
 async function load() {
 	try {
 		list.value = await api.listTeachers()
+		if (!schema.value) {
+			const catalog = await api.entityCatalog()
+			const raw = (catalog || []).find((e) => e.name === 'teacher')
+			schema.value = {
+				name: 'teacher',
+				label: '老师',
+				fields: ['name', 'subject'],
+				required: ['name'],
+				...(raw || {}),
+				fields: ['name', 'subject'],
+				required: ['name'],
+			}
+		}
 	} catch (e) {
 		uni.showToast({ title: e.message, icon: 'none' })
 	}
 }
 
-async function add() {
+async function add(payload) {
 	try {
-		await api.createTeacher({
-			name: form.value.name.trim(),
-			subject: form.value.subject.trim() || null,
+		await writeViaTool('upsert_teacher', {
+			name: (payload.name || '').trim(),
+			subject: (payload.subject || '').trim() || null,
 		})
 		form.value = { name: '', subject: '' }
 		load()
@@ -61,7 +78,7 @@ function remove(t) {
 		success: async (r) => {
 			if (!r.confirm) return
 			try {
-				await api.deleteTeacher(t.id)
+				await writeViaTool('delete_teacher', { id: t.id })
 				load()
 			} catch (e) {
 				uni.showToast({ title: e.message, icon: 'none' })
@@ -73,8 +90,6 @@ function remove(t) {
 
 <style scoped>
 .page { padding: 20rpx; }
-.form { background: #fff; border-radius: 12rpx; padding: 20rpx; margin-bottom: 20rpx; }
-.input { background: #f2f3f5; border-radius: 8rpx; padding: 16rpx 20rpx; font-size: 27rpx; margin-bottom: 14rpx; }
 .row {
 	background: #fff; border-radius: 12rpx; padding: 24rpx; margin-bottom: 12rpx;
 	display: flex; justify-content: space-between; align-items: center;
@@ -84,5 +99,4 @@ function remove(t) {
 .sub { font-size: 24rpx; color: #86909c; display: block; margin-top: 6rpx; line-height: 1.5; }
 .del { color: #cf1322; font-size: 26rpx; flex-shrink: 0; }
 .empty { text-align: center; color: #86909c; margin-top: 60rpx; font-size: 26rpx; padding: 0 40rpx; line-height: 1.6; }
-.primary { background: #2f6fed; color: #fff; font-size: 27rpx; }
 </style>

@@ -1,7 +1,7 @@
 {
 	"pages": [
-		{ "path": "pages/schedule/index", "style": { "navigationBarTitleText": "课表" } },
 		{ "path": "pages/chat/index", "style": { "navigationBarTitleText": "对话排课" } },
+		{ "path": "pages/schedule/index", "style": { "navigationBarTitleText": "课表" } },
 		{ "path": "pages/data/index", "style": { "navigationBarTitleText": "数据管理" } },
 		{ "path": "pages/settings/index", "style": { "navigationBarTitleText": "设置" } },
 		{ "path": "pages/data/teachers", "style": { "navigationBarTitleText": "老师管理" } },
@@ -15,8 +15,8 @@
 		"selectedColor": "#2f6fed",
 		"backgroundColor": "#ffffff",
 		"list": [
-			{ "pagePath": "pages/schedule/index", "text": "课表" },
 			{ "pagePath": "pages/chat/index", "text": "对话排课" },
+			{ "pagePath": "pages/schedule/index", "text": "课表" },
 			{ "pagePath": "pages/data/index", "text": "数据" },
 			{ "pagePath": "pages/settings/index", "text": "设置" }
 		]

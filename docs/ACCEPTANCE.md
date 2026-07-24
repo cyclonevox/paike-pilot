@@ -17,7 +17,8 @@
 
 ## 2. 课表不变量（INV）
 
-对任意一次 `POST /api/schedule/run` 产出的课表，`verify_timetable` 必须逐项通过：
+对任意一次 `POST /api/schedule/run` 产出的、且为 **current** 的课表版本，
+`verify_timetable` 必须逐项通过：
 
 | 编号 | 不变量 | 违反即 |
 |---|---|---|
@@ -32,6 +33,9 @@
 | INV-9 | 全部排课满足 1≤day≤days_per_week 且 1≤period≤periods_per_day | FAIL |
 | INV-10 | 同班同课程同一天 ≤1 节（除非 weekly_count > days_per_week） | FAIL |
 | INV-11 | 课表行 / 授课计划中，班级与课程双方 grade 均非空时必须相等 | FAIL |
+| INV-12 | 无违反 locked 的 course_unavailable 硬约束的排课（课程禁用时段） | FAIL |
+| INV-13 | 无违反 locked 的 teachers_mutex 硬约束（组内任意两人不同格） | FAIL |
+| INV-14 | 无违反 locked 的 teachers_same_slot 硬约束（组内占用格集合相等） | FAIL |
 
 软约束（hard=0）不列入 FAIL，但 `verify` 输出违反数作为 WARN 供观察。
 
@@ -41,8 +45,10 @@
 
 ### L1 单元测试（server/tests/test_scheduler.py）
 - 空数据排课 → 空结果，不报错。
-- 单一 plan 无约束 → 全部排上，满足 INV-1..10。
+- 单一 plan 无约束 → 全部排上，满足 INV-1..14。
 - teacher_unavailable 全封死 → 该 plan 进 unplaced，其余正常。
+- course_unavailable 封死上午 → 该课程不得出现在上午格；与 plan_fixed 冲突 → 抛错。
+- teachers_mutex / teachers_same_slot → 满足 INV-13/14；同堂要求周课时总和一致。
 - 两条 plan_fixed 撞同一格 → run 返回 4xx 且说明冲突，不落库。
 - 同 seed 两次求解结果完全一致（确定性）。
 - weekly_count > 可排格数 → 超出部分进 unplaced，INV-4 成立。
@@ -53,14 +59,26 @@
 - 删除老师 → 其 plans/constraints/timetable 级联清理（外键 ON DELETE CASCADE）。
 - settings 修改后在 /meta/summary 可见。
 - 错误响应形状为 `{"detail": str}`。
+- **课表版本**：连续两次 `/schedule/run` 保留两版；`/schedule/revert` 切回后 GET 与旧版一致；超出保留上限（默认 20）裁剪最旧。
+- **工具总线**：`/api/tools/plan` 写操作返回 draft；`/api/tools/commit` 落库；与 catalog 同源。
 
 ### L3 LLM 解析测试（server/tests/test_llm.py，全部 mock transport）
-- prompt 中包含实体清单与 settings（老师名、班级名、days_per_week）。
-- 合法 JSON 草案 → 正确映射出 teacher_id/class_id/course_id 与节次区间。
+- prompt（Skill，由 catalog 生成）中包含实体清单与 settings（老师名、班级名、days_per_week）。
+- Skill 正文与 `constraint_catalog.llm_type_fragments` 无漂移。
+- 合法 JSON 草案 → 正确映射出 teacher_id/class_id/course_id 与节次区间；同堂/互斥映射 `payload.teacher_ids`。
 - "下午" 依据 morning_periods 映射为正确节次区间（由 LLM 输出，测试断言后端不二次篡改）。
 - 实体名无法匹配 → understood=false 且 questions 非空，constraints 为空。
 - LLM 返回非 JSON / HTTP 错误 / 超时 → 接口 502/503 + `{"detail": ...}`，不抛栈。
 - 未配置 API Key → 503 且提示配置方法。
+- **多轮上下文**：`history` 出现在 system 与本轮 user 之间；`POST /api/chat/parse` 接受 `history`（前端「清空对话」即不再带上）。
+- 对话页源码须含「清空对话」「处理中」pending 气泡，且 `chatParse` 带 history（`check_frontend.py`）。
+- **古怪需求原语拆解**（`harness/weird_scenarios.py` + `test_weird_decompose.py`）：
+  不用旧「周五下午不排」素材；mock 金标强制：话术→原语组合→bulk→排课→INV-1..14 + 场景语义断言；
+  含糊话术须追问。真模型拆解见 §6 live。
+- **主数据工具**（二期）：Skill 含 `upsert_*` / `delete_*`；mock「加班/加课」→ `actions`→`tool_drafts`→commit；
+  e2e「对话建计划→确认→排课→verify」。
+- **三期表示同源**：对话为默认首页 + 课表摘要面板；数据页写入须 `writeViaTool`/`toolsCommit`
+  （`check_frontend.py` 断言）；`GET /api/meta/views` 提供列表列与课表轴。
 
 ### L4 黄金路径 e2e（server/tests/test_e2e.py）
 **剧本（模拟教务处老师真实操作，顺序执行）：**
@@ -68,18 +86,27 @@
 2. 手工加约束：李老师周三全天不排（locked=1, source=manual）。
 3. mock LLM 注入"王老师周五下午不排课"草案 → /chat/parse → /constraints/bulk 锁定。
 4. 锁定 plan_fixed：三年级2班体育固定周二第5节。
-5. POST /schedule/run → 200，统计正确。
-6. **verify_timetable 全量校验 INV-1..11 必须 PASS**。
+5. POST /schedule/run → 200，统计正确（追加为 current 版本）。
+6. **verify_timetable 全量校验 INV-1..14 必须 PASS**（仅校验 current）。
 7. GET /schedule?class_id=… 课表形状正确（覆盖计划内全部课程）。
 8. GET /export/timetable.xlsx → 200；用 openpyxl 重新打开校验：
    每班一张 sheet、三年级2班周二第5节=体育、单元格内容与 DB 一致。
 9. 解锁并删除步骤 3 的约束 → 重排 → verify 仍 PASS 且课表有变化。
 10. 清空 plans → 重排 → 空课表，不报错。
 
-### L5 前端冒烟（harness/check_frontend.sh）
+**二期增补（`test_entity_tools.py`）**：mock LLM 产出 `upsert_class`/`upsert_course` →
+`tools/commit` → 再 `upsert_plan` → `schedule/run` → verify PASS。
+
+### L5 前端冒烟（harness/check_frontend.sh + harness/test_frontend_lan.py）
 - `npm run build:h5` 成功退出码 0。
 - pages.json 注册的页面文件全部存在。
 - `api/client.js` 中 API 路径清单与后端路由清单一致（脚本比对，防前后端漂移）。
+- **H5 局域网契约（防手机连不上后端）**：
+  - H5 `DEFAULT_BASE` 必须为同源空串，禁止默认 `localhost:8000`。
+  - `resolveBase` 必须在「页面 host 非 loopback + 基址为 localhost/127.0.0.1」时强制改走同源 `''`，并清除有毒 localStorage。
+  - `vite.config.js`：`server.host` 为 `0.0.0.0`（或 `true`），且 `/api` 反代本机 `:8000`。
+  - `docker/h5/nginx.conf`：`location /api` 反代后端（Docker 手机访问同口径）。
+  - 决议用例见 `harness/check_frontend.py` 的 `LAN_BASE_CASES`（pytest 覆盖）。
 
 ---
 
@@ -103,6 +130,11 @@ server/.venv/bin/python -m pytest -m live server/tests   # 可选：真实 DeepS
 ```
 
 ## 6. live 联测（可选，默认跳过）
-`pytest -m live`：真实调一次大模型解析"王志强老师周五下午不要排课"，
-断言草案结构合法（不断言具体取值，容忍模型波动）。
+`pytest -m live`：
+
+1. **古怪场景套件**（`server/tests/test_weird_decompose.py`）：对 `harness/weird_scenarios.py`
+   中可解话术真实调模型 → 期望原语类型 ⊆ 草案 → bulk → 排课 → verify + 语义断言；
+   含糊话术须 `understood=false` 或 `questions` 非空。
+2. **旧烟测**：`test_live_deepseek_parse` 仍解析一句简单不可用（容忍模型波动）。
+
 凭据任一即可：`DEEPSEEK_API_KEY`，或本机 OpenCode Zen/Go 自动发现（config.py 解析，默认 Zen `deepseek-v4-flash-free`）。

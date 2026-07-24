@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""独立课表校验器：对当前库中的课表逐项校验 ACCEPTANCE.md §2 的不变量 INV-1..11。
+"""独立课表校验器：对当前库中的课表逐项校验 ACCEPTANCE.md §2 的不变量 INV-1..14。
 
 铁律：本模块【禁止 import app.scheduler】。它按不变量定义独立重算，
 与排课算法互为冗余，算法写错了这里必须能抓住。
@@ -17,7 +17,7 @@ import json
 import sqlite3
 import sys
 import tempfile
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -25,8 +25,30 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DB = PROJECT_ROOT / "server" / "data" / "paike.db"
 
 CONSTRAINT_TYPES = {
-    "teacher_unavailable", "class_unavailable", "plan_fixed", "teacher_max_per_day",
+    "teacher_unavailable", "class_unavailable", "plan_fixed",
+    "teacher_max_per_day", "course_unavailable",
+    "teachers_same_slot", "teachers_mutex",
 }
+
+
+def _payload_teacher_ids(c) -> list[int]:
+    raw = c["payload"] if "payload" in c.keys() else None
+    if raw is None or raw == "":
+        return []
+    if isinstance(raw, dict):
+        data = raw
+    else:
+        try:
+            data = json.loads(raw)
+        except (TypeError, json.JSONDecodeError):
+            return []
+    out = []
+    for x in data.get("teacher_ids") or []:
+        try:
+            out.append(int(x))
+        except (TypeError, ValueError):
+            continue
+    return out
 
 
 @dataclass
@@ -57,8 +79,24 @@ def _day_matches(c_day, day) -> bool:
     return c_day is None or c_day == day
 
 
+def _current_run_id(conn: sqlite3.Connection) -> str | None:
+    """优先 schedule_runs.is_current；无元数据时回退到 timetable 最新 run_id。"""
+    try:
+        r = conn.execute(
+            "SELECT run_id FROM schedule_runs WHERE is_current = 1 LIMIT 1"
+        ).fetchone()
+        if r:
+            return r[0]
+    except sqlite3.OperationalError:
+        pass
+    r = conn.execute(
+        "SELECT run_id FROM timetable ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    return r[0] if r else None
+
+
 def verify(conn: sqlite3.Connection) -> Report:
-    """校验 timetable 当前内容。conn 为普通 sqlite3 连接（需已建表）。"""
+    """校验当前课表版本（schedule_runs.is_current）。conn 需已建表。"""
     conn.row_factory = sqlite3.Row
     rep = Report()
 
@@ -66,9 +104,13 @@ def verify(conn: sqlite3.Connection) -> Report:
     days = int(settings.get("days_per_week", 5))
     periods = int(settings.get("periods_per_day", 8))
 
-    tt = _rows(conn, "SELECT * FROM timetable")
+    run_id = _current_run_id(conn)
+    if run_id:
+        tt = _rows(conn, "SELECT * FROM timetable WHERE run_id = ?", (run_id,))
+        unplaced = _rows(conn, "SELECT * FROM unplaced WHERE run_id = ?", (run_id,))
+    else:
+        tt, unplaced = [], []
     plans = {r["id"]: r for r in _rows(conn, "SELECT * FROM plans")}
-    unplaced = _rows(conn, "SELECT * FROM unplaced")
     constraints = _rows(conn, "SELECT * FROM constraints WHERE locked = 1")
     class_rows = {r["id"]: r for r in _rows(conn, "SELECT id, name, grade FROM classes")}
     course_rows = {r["id"]: r for r in _rows(conn, "SELECT id, name, grade FROM courses")}
@@ -122,19 +164,27 @@ def verify(conn: sqlite3.Connection) -> Report:
         if u["plan_id"] not in plans:
             rep.violations.append(f"INV-4 未排报告引用无效 plan#{u['plan_id']}")
 
-    # ---- INV-5 / INV-6：不可用时段（硬约束）----
+    # ---- INV-5 / INV-6 / INV-12：不可用时段（硬约束）----
     for e in tt:
         for c in constraints:
             if not c["hard"]:
                 continue
             hit = False
+            inv = None
+            who = ""
             if c["type"] == "teacher_unavailable" and c["teacher_id"] == e["teacher_id"]:
                 hit = _day_matches(c["day"], e["day"]) and e["period"] in _periods_covered(c)
-            if c["type"] == "class_unavailable" and c["class_id"] == e["class_id"]:
+                inv, who = "INV-5", "老师"
+            elif c["type"] == "class_unavailable" and c["class_id"] == e["class_id"]:
                 hit = _day_matches(c["day"], e["day"]) and e["period"] in _periods_covered(c)
+                inv, who = "INV-6", "班级"
+            elif c["type"] == "course_unavailable" and c["course_id"] == e["course_id"]:
+                # class_id 为空=该课程所有班级；有值=仅限指定班
+                if c["class_id"] is not None and c["class_id"] != e["class_id"]:
+                    continue
+                hit = _day_matches(c["day"], e["day"]) and e["period"] in _periods_covered(c)
+                inv, who = "INV-12", "课程"
             if hit:
-                who = "老师" if c["type"] == "teacher_unavailable" else "班级"
-                inv = "INV-5" if c["type"] == "teacher_unavailable" else "INV-6"
                 rep.violations.append(f"{inv} 违反{who}不可用约束#{c['id']}: {label(e)}")
 
     # ---- INV-7：plan_fixed 硬约束必须精确满足 ----
@@ -192,6 +242,38 @@ def verify(conn: sqlite3.Connection) -> Report:
         bad = _grades_mismatch(e["class_id"], e["course_id"])
         if bad:
             rep.violations.append(f"INV-11 课表年级不一致: {label(e)} {bad}")
+
+    # ---- INV-13：老师互斥 — 组内任意两人不得同 (day, period) ----
+    busy_by_teacher: dict[int, set] = defaultdict(set)
+    for e in tt:
+        busy_by_teacher[e["teacher_id"]].add((e["day"], e["period"]))
+
+    for c in constraints:
+        if c["type"] != "teachers_mutex" or not c["hard"]:
+            continue
+        ids = _payload_teacher_ids(c)
+        for i, a in enumerate(ids):
+            for b in ids[i + 1:]:
+                overlap = busy_by_teacher[a] & busy_by_teacher[b]
+                for d, p in sorted(overlap):
+                    na = names["teacher"].get(a, a)
+                    nb = names["teacher"].get(b, b)
+                    rep.violations.append(
+                        f"INV-13 互斥同格: 约束#{c['id']} {na} 与 {nb} 同在 周{d}第{p}节")
+
+    # ---- INV-14：老师同堂 — 组内占用格集合必须相等 ----
+    for c in constraints:
+        if c["type"] != "teachers_same_slot" or not c["hard"]:
+            continue
+        ids = _payload_teacher_ids(c)
+        if len(ids) < 2:
+            continue
+        sets = {tid: frozenset(busy_by_teacher[tid]) for tid in ids}
+        uniq = set(sets.values())
+        if len(uniq) > 1:
+            detail = ", ".join(
+                f"{names['teacher'].get(tid, tid)}={sorted(sets[tid])}" for tid in ids)
+            rep.violations.append(f"INV-14 同堂占用不一致: 约束#{c['id']} {detail}")
 
     # ---- 软约束违反 → WARN（不 FAIL）----
     for e in tt:

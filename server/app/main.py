@@ -5,7 +5,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from . import config, db
-from .routers import chat, constraints, export, meta, schedule
+from .routers import chat, constraints, export, meta, schedule, tools
 
 
 def create_app(db_path=None) -> FastAPI:
@@ -28,7 +28,7 @@ def create_app(db_path=None) -> FastAPI:
         return JSONResponse(status_code=422,
                             content={"detail": "请求参数错误：" + "；".join(parts)})
 
-    for m in (meta, constraints, schedule, chat, export):
+    for m in (meta, constraints, schedule, chat, export, tools):
         app.include_router(m.router)
 
     @app.get("/api/health")

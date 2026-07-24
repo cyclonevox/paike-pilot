@@ -8,7 +8,8 @@ from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
-from .db import get_settings, rows
+from .db import get_current_run_id, get_settings, rows
+
 
 THIN = Border(*[Side(style="thin")] * 4)
 CENTER = Alignment(horizontal="center", vertical="center", wrap_text=True)
@@ -48,10 +49,15 @@ def _grid_sheet(ws, title: str, days: int, periods: int, cell, empty: str = "") 
 
 
 def build_workbook(conn: sqlite3.Connection) -> bytes:
-    """生成 xlsx 字节流。课表取 timetable 当前内容（最近一次 run）。"""
+    """生成 xlsx 字节流。课表取当前 schedule_runs.is_current 对应 run。"""
     s = get_settings(conn)
     days, periods = int(s["days_per_week"]), int(s["periods_per_day"])
-    tt = rows(conn, "SELECT * FROM timetable")
+    run_id = get_current_run_id(conn)
+    if run_id:
+        tt = rows(conn, "SELECT * FROM timetable WHERE run_id = ?", (run_id,))
+        unplaced = rows(conn, "SELECT * FROM unplaced WHERE run_id = ?", (run_id,))
+    else:
+        tt, unplaced = [], []
     teachers = {t["id"]: t["name"] for t in rows(conn, "SELECT id, name FROM teachers")}
     classes = rows(conn, "SELECT * FROM classes ORDER BY name")
     courses = {
@@ -96,7 +102,6 @@ def build_workbook(conn: sqlite3.Connection) -> bytes:
         ws.column_dimensions[get_column_letter(i)].width = w
 
     # ---- 未排报告（若有）----
-    unplaced = rows(conn, "SELECT * FROM unplaced")
     if unplaced:
         ws = wb.create_sheet("未排课时")
         ws.append(["班级", "课程", "缺少节数", "原因"])

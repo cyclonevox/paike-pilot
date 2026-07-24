@@ -199,3 +199,17 @@ def summary(conn: sqlite3.Connection = Depends(get_db)):
         "courses": courses,
         "settings": db.get_settings(conn),
     }
+
+
+@router.get("/meta/entities")
+def entity_schema():
+    """前端 DynamicEntityForm：与 LLM entity catalog 同源。"""
+    from .. import entity_catalog
+    return entity_catalog.ui_schema()
+
+
+@router.get("/meta/views")
+def view_schema():
+    """列表列 + 课表轴（表示层与工具同源）。"""
+    from .. import view_catalog
+    return view_catalog.ui_schema()

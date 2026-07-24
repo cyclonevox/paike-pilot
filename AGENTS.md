@@ -2,7 +2,9 @@
 
 ## 项目是什么
 paike-pilot：AI 辅助排课系统。uni-app 前端（小程序/App/H5）+ FastAPI 后端 + SQLite。
-LLM（DeepSeek）只把自然语言翻译成结构化约束，**排课由确定性算法完成**。
+LLM（DeepSeek）只把自然语言翻译成结构化约束 / 工具草案，**排课由确定性算法完成**。
+扩能力 = 扩 `constraint_catalog` / `entity_catalog`（+ INV + 必要时 IR 原语）+ 工具登记；
+**禁止**只在 `scheduler` 里按 type 打补丁。
 
 ## 必读文档（按顺序）
 1. `docs/ARCHITECTURE.md` — 架构与数据模型的唯一权威来源
@@ -15,8 +17,8 @@ LLM（DeepSeek）只把自然语言翻译成结构化约束，**排课由确定�
 3. **校验器独立**：`harness/verify_timetable.py` 禁止 import `app.scheduler`。
 4. **新硬约束先登记**：新增约束类型/硬规则 → 先在 ACCEPTANCE.md §2 登记 INV，
    在 verify_timetable.py 实现校验，然后才写功能代码。
-5. **LLM 不排课**：不得让大模型直接生成/修改 timetable 行；LLM 只产出约束草案，
-   且草案必须 locked=1（人确认）后才参与排课。
+5. **LLM 不排课**：不得让大模型直接生成/修改 timetable 行；LLM 只产出约束/工具草案，
+   且草案必须 locked=1（人确认 / tools/commit）后才参与排课。
 6. **测试不依赖真实 API Key**：LLM 测试 mock transport；live 测试打 `@pytest.mark.live`。
 7. **工具链不外溢**：node/python 依赖只装在项目 `.tools/` 与 `server/.venv/` 内，
    不安装到系统目录。运行 node/npm 前 `export PATH="$PWD/.tools/node/bin:$PATH"`。

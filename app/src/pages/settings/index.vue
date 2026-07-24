@@ -5,10 +5,12 @@
 			<input v-model="base" class="input" placeholder="留空=同源 /api；或 http://192.168.x.x:8000" />
 			<view class="btn-row">
 				<button class="btn primary small" @click="saveBase">保存地址</button>
+				<button class="btn small" @click="useLanBackend">填局域网</button>
 				<button class="btn small" @click="check">测试连接</button>
 			</view>
+			<view class="resolved">实际请求：{{ resolved }}</view>
 			<view class="status" :class="statusOk ? 'ok' : ''">{{ status }}</view>
-			<view class="tip">H5（含 Docker 的 :8080）默认同源 /api，一般留空即可。小程序/App 或直连后端时填 `http://局域网IP:8000`。大模型凭据在后端（OpenCode Zen/Go 或 server/.env），不会暴露到前端。</view>
+			<view class="tip">手机请用电脑的局域网地址打开 H5（如 http://192.168.x.x:5173），地址栏留空走同源反代。不要填 localhost——在手机上会指到手机自己。大模型凭据在后端，不会暴露到前端。</view>
 		</view>
 
 		<view class="card">
@@ -25,15 +27,21 @@
 <script setup>
 import { ref } from 'vue'
 import { onShow } from '@dcloudio/uni-app'
-import { api, getBase, setBase } from '@/api/client.js'
+import { api, getBase, setBase, describeBase } from '@/api/client.js'
 
 const base = ref('')
+const resolved = ref('')
 const s = ref({ days_per_week: 5, periods_per_day: 8, morning_periods: 4 })
 const status = ref('未测试')
 const statusOk = ref(false)
 
+function refreshResolved() {
+	resolved.value = describeBase()
+}
+
 onShow(async () => {
 	base.value = getBase()
+	refreshResolved()
 	try {
 		s.value = await api.getSettings()
 	} catch (e) {
@@ -43,10 +51,29 @@ onShow(async () => {
 
 function saveBase() {
 	setBase(base.value.trim())
+	base.value = getBase()
+	refreshResolved()
 	uni.showToast({ title: '已保存', icon: 'none' })
 }
 
+function useLanBackend() {
+	// #ifdef H5
+	if (typeof window !== 'undefined' && window.location.hostname) {
+		const host = window.location.hostname
+		if (host === 'localhost' || host === '127.0.0.1') {
+			uni.showToast({ title: '请用局域网 IP 打开本页后再点', icon: 'none' })
+			return
+		}
+		base.value = `http://${host}:8000`
+		saveBase()
+		return
+	}
+	// #endif
+	uni.showToast({ title: '仅 H5 可用', icon: 'none' })
+}
+
 async function check() {
+	refreshResolved()
 	try {
 		const h = await api.health()
 		s.value = await api.getSettings()
@@ -81,7 +108,8 @@ async function saveSettings() {
 .btn-row { display: flex; gap: 16rpx; }
 .small { padding: 0 28rpx; height: 60rpx; line-height: 60rpx; font-size: 26rpx; }
 .primary { background: #2f6fed; color: #fff; }
-.status { margin-top: 14rpx; font-size: 25rpx; color: #cf1322; }
+.resolved { margin-top: 12rpx; font-size: 24rpx; color: #4e5969; word-break: break-all; }
+.status { margin-top: 10rpx; font-size: 25rpx; color: #cf1322; }
 .status.ok { color: #389e0d; }
 .tip { font-size: 23rpx; color: #86909c; margin-top: 14rpx; line-height: 1.7; }
 </style>

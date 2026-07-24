@@ -83,23 +83,35 @@ LLM 解析结果是**草案（draft）**，前端展示"我理解为……"，�
 防止残留永远无法满足的固定要求（否则 INV-7 判定课表非法）。
 
 ### 3.2 constraints（约束表）
-统一约束模型，四种类型：
+统一约束模型；业务类型登记在 `constraint_catalog`（validate/compile/LLM/UI 同源）：
 
 | type | 含义 | 使用的字段 |
 |---|---|---|
 | teacher_unavailable | 老师不可用时段 | teacher_id, day?, period_start, period_end |
 | class_unavailable | 班级不可用时段（如班级活动） | class_id, day?, period_start, period_end |
+| course_unavailable | 课程禁用时段（某课不排在某时段；可限班） | course_id, class_id?, day?, period_start, period_end |
 | plan_fixed | 把某班某课程钉死在指定节次 | class_id, course_id, day, period_start(=period_end) |
 | teacher_max_per_day | 老师每天最多 N 节课 | teacher_id, value |
+| teachers_same_slot | 同堂：组内老师占用格集合相等 | payload.teacher_ids（≥2；周课时总和须相同） |
+| teachers_mutex | 互斥：组内任意两人不得同格 | payload.teacher_ids（≥2） |
 
-公共字段：`day` NULL 表示"每天"；`hard` 1=硬约束（不可违反）/0=软约束（只参与打分）；
+公共字段：`day` NULL 表示"每天"；`payload` JSON（同堂/互斥等）；
+`hard` 1=硬约束（不可违反）/0=软约束（只参与打分）；
 `locked` 0=草案/1=生效；`source` manual/chat。
 
-### 3.3 timetable（排课结果）与 unplaced（未排报告）
+约束经 catalog **compile** 为 IR effects（forbid/fix/cap/same_slot/mutex）；
+`scheduler.solve` **只吃 effects**，禁止再按 type 打补丁。
+
+### 3.3 timetable / unplaced / schedule_runs（课表版本）
 `timetable: id, run_id, class_id, course_id, teacher_id, plan_id, day, period`。
 `unplaced: id, run_id, plan_id, missing, reason`（排不下的课时数与原因）。
-每次排课生成新 `run_id`，两张表**整体替换**：先删旧行再插入，保证库中永远是最近一次
-完整结果，不存在"半张课表"状态。unplaced 落库是 INV-4（无静默丢失）的可审计依据。
+`schedule_runs: run_id, created_at, placed, unplaced_count, seed, note, is_current`。
+
+每次 `POST /api/schedule/run` 生成新 `run_id`，**追加**写入 timetable/unplaced（不再整表删除），
+并把该 run 标为 `is_current=1`。查询 / 导出 / `verify_timetable` 只看 current。
+`POST /api/schedule/revert {run_id}` 切换 current（只回退课表结果，不回退约束/计划）。
+历史最多保留最近 20 个 run，更早的元数据与行一并删除。
+INV-4（无静默丢失）的可审计依据仍是 current 版的 unplaced。
 
 ### 3.4 settings
 `key/value` JSON 存储：`days_per_week`(默认5)、`periods_per_day`(默认8)、
@@ -113,8 +125,9 @@ LLM 解析结果是**草案（draft）**，前端展示"我理解为……"，�
 ```
 用户: "张建国周五下午不排课，三年级2班的体育固定在周二第5节"
   │
-  ▼ POST /api/chat/parse {message}
+  ▼ POST /api/chat/parse {message, history?}
 后端: 装载 实体清单(老师/班级/课程) + settings → 构造 prompt
+  │   history = 本页先前 user/assistant 文本（无服务端 session 表；前端「清空对话」即丢上下文）
   │   → DeepSeek (response_format=json_object) → 原始 JSON
   │   → 实体名→ID 映射（精确匹配 → 去重包含匹配 → 失败进 questions）
   ▼
@@ -129,22 +142,32 @@ LLM 解析结果是**草案（draft）**，前端展示"我理解为……"，�
 POST /api/constraints/bulk → 写表 locked=1, source='chat'
   │
   ▼ 用户点【重新排课】
-POST /api/schedule/run → 新 run_id 整体替换 timetable → 返回结果统计
+POST /api/schedule/run → 新 run_id 追加课表版本并标为 current → 返回结果统计
+  │   （历史可 GET /api/schedule/runs 查看；POST /api/schedule/revert 切回）
 ```
+
+多轮追问（如「改成周四」）靠请求里的 `history`；清空对话只清前端消息列表，**不删**已锁定约束。
 
 ### 4.2 排课引擎流程（scheduler.solve）
 1. **装载**：settings、plans、locked=1 的 constraints。
-2. **预放置**：处理 `plan_fixed`，直接占格；两 fixed 冲突 → 立即失败并说明。
-3. **展开**：每条 plan 展开为 weekly_count 个 lesson 单元。
-4. **搜索**：回溯法。
-   - 选点策略 MRV：永远先排"候选格最少"的 lesson。
-   - 候选格 = 全部 (day,period) 过滤：教师忙、班级忙、teacher_unavailable、
-     class_unavailable、教师日限额、**同班同课程同日唯一**（硬规则，见 5.3）。
-   - 排序启发：候选格按软约束打分降序（课程在一周内分散、教师负载均衡）。
-   - 回溯预算 `max_backtracks`（默认 20000），确定性 `seed` 参数（默认可复现）。
-5. **输出**：`placements` + `unplaced`（预算耗尽仍排不下的 lessons，
-   逐条注明原因猜测：教师时间不足/班级时间不足/计划超容量）。
-6. **落库**：调用方（router）负责整体替换 timetable 表。
+2. **Compile**：`constraint_catalog.compile_constraints` → IR effects。
+3. **预放置**：处理 FixLesson，直接占格；冲突 → 立即失败并说明。
+4. **展开**：每条 plan 展开为 weekly_count 个 lesson 单元。
+5. **搜索**：回溯法（MRV + 软约束打分 + 预算）；遵守 forbid/cap/mutex/same_slot。
+6. **输出**：`placements` + `unplaced`（预算耗尽仍排不下的 lessons）。
+7. **落库**：调用方（router 或 `run_schedule` 工具）追加新 `run_id` 并更新 current。
+
+### 4.4 工具总线（表示层同源）
+统一形状：`{name, args} → {ok, draft|result, error}`。写操作默认 **draft**，
+人确认后 `POST /api/tools/commit` 才落库。工具：
+`list_entities` / `list_constraints` / `get_schedule` / `list_runs` /
+`upsert_constraint` / `upsert_teacher|class|course|plan` / `delete_*` /
+`run_schedule` / `revert_schedule`。
+
+主数据字段登记在 `entity_catalog`；列表列与课表轴登记在 `view_catalog`
+（`GET /api/meta/views`）。UI DynamicEntityForm / 课表网格与 LLM Skill 同源。
+对话为主壳（默认首页），确认卡走 `tools/commit`；数据页写路径同一套 `writeViaTool`。
+运行时 LLM System = `llm_skills`，禁止直接写 timetable。课表轴当前仅为 `(day, period)`。
 
 ### 4.3 导出流程
 GET /api/export/timetable.xlsx → openpyxl 生成：
@@ -162,7 +185,7 @@ GET /api/export/timetable.xlsx → openpyxl 生成：
 ### 5.2 为什么自研回溯求解器而不是 OR-Tools
 - 规模小（≤400 课时、≤280 格/班），回溯+MRV 毫秒~秒级可解。
 - 零原生依赖（OR-Tools 对 Python 3.14 的支持滞后风险）。
-- 约束类型只有 4 种且形状规整，自研代码 ~200 行，行为完全可控、可测试。
+- 约束类型只有 5 种且形状规整，自研代码 ~200 行，行为完全可控、可测试。
 - 若未来规模上来，`scheduler.solve` 是纯函数接口，可整体替换为 CP-SAT 实现。
 
 ### 5.3 内置硬规则（不属于约束表，引擎永远遵守）
@@ -173,8 +196,9 @@ GET /api/export/timetable.xlsx → openpyxl 生成：
 - R5 每个 plan 排满的节数 == weekly_count，否则进 unplaced 报告。
 
 ### 5.4 LLM 集成的可测试性
-`llm.parse_constraints(message, context, *, transport=None)`：
+`llm.parse_constraints(message, context, *, history=None, transport=None)`：
 `transport` 是可注入的 HTTP 调用 callable，生产环境用 httpx，测试注入桩函数。
+`history` 为可选多轮 `[{role, content}, ...]`（最多 12 轮）。
 **任何测试不得依赖真实 API Key**；live 测试单独打标、默认跳过。
 
 ### 5.5 LLM 凭据来源与安全
@@ -197,13 +221,21 @@ Key 只存后端，前端永不接触；`/api/health` 只报告 provider 与模�
 | PUT/DELETE | /teachers/{id} 等 | 修改 / 删除 |
 | GET/POST/DELETE | /plans, /plans/{id} | 授课计划 |
 | GET/POST | /constraints | 列表（含草案）/ 新建 |
+| GET | /constraints/catalog | 约束类型 schema（动态表单 / 与 LLM 同源） |
 | POST | /constraints/bulk | 批量确认（chat 草案落库） |
 | PUT/DELETE | /constraints/{id} | 锁定切换 / 删除 |
 | GET/PUT | /settings | 排课时间结构 |
 | GET | /meta/summary | 实体清单+设置（LLM 上下文/前端下拉） |
-| POST | /chat/parse | 自然语言 → 约束草案 |
-| POST | /schedule/run | 执行排课 → 统计+unplaced |
-| GET | /schedule?class_id=\|teacher_id= | 查询当前课表 |
+| GET | /meta/entities | 主数据 entity catalog schema（DynamicEntityForm） |
+| GET | /meta/views | 列表列 + 课表轴（view catalog；预留 slot 扩展注释） |
+| POST | /chat/parse | 自然语言 → 约束草案 + actions + tool_drafts；body `{message, history?}` |
+| GET | /tools | 工具清单 |
+| POST | /tools/plan | 工具草案（calls 或 message→LLM） |
+| POST | /tools/commit | 人确认执行写工具（约束/主数据） |
+| POST | /schedule/run | 执行排课 → 追加版本 + 统计/unplaced |
+| GET | /schedule/runs | 课表历史版本列表 |
+| POST | /schedule/revert | 切换 current 课表版本（不改约束） |
+| GET | /schedule?class_id=\|teacher_id= | 查询 **current** 课表 |
 | GET | /export/timetable.xlsx | 导出 Excel |
 
 错误约定：4xx 返回 `{"detail": "人类可读的中文错误"}`；实体名消歧失败不算错误，
@@ -215,21 +247,24 @@ Key 只存后端，前端永不接触；`/api/health` 只报告 provider 与模�
 
 ```
 app/src/
-├── pages.json, manifest.json     # 路由与编译配置
-├── api/client.js                 # fetch 封装 + baseURL 设置持久化
+├── pages.json                    # 默认首页 = 对话排课
+├── api/client.js                 # fetch + writeViaTool（tools/commit）
+├── components/
+│   ├── TimetableGrid.vue
+│   └── DynamicEntityForm.vue
 ├── pages/
-│   ├── schedule/index.vue        # 课表网格（班级/教师切换），导出按钮
-│   ├── data/teachers.vue         # 老师管理（列表+增删改）
-│   ├── data/classes.vue          # 班级管理
-│   ├── data/courses.vue          # 课程管理
-│   ├── data/plans.vue            # 授课计划（班+课+师+周节数）
-│   ├── data/constraints.vue      # 约束列表（锁定/删除）
-│   ├── chat/index.vue            # 对话排课：消息流+草案确认卡+重新排课
-│   └── settings/index.vue        # 时间结构、后端地址、API 状态
-└── components/TimetableGrid.vue  # 课表网格组件
+│   ├── chat/index.vue            # 主壳：对话 + 确认卡 + 课表摘要
+│   ├── schedule/index.vue        # 完整课表 / 导出 / 历史版本
+│   ├── data/*.vue                # DynamicForm；写入走 writeViaTool
+│   └── settings/index.vue
 ```
 
 状态：无全局状态库（Pinia 不引入），页面级 `onShow` 拉取。KISS。
+
+H5 后端地址（`api/client.js`）：
+- 默认**同源空串**，开发靠 vite `/api` 反代，Docker 靠 nginx `/api` 反代。
+- 手机用局域网 IP 打开时，若 localStorage 残留 `localhost`/`127.0.0.1`，必须丢弃并走同源（否则请求打到手机自己）。契约由 `harness/check_frontend.py` / `test_frontend_lan.py` 强制。
+- 非 H5（小程序/App）默认 `http://localhost:8000`，真机需在设置里填电脑局域网 IP。
 
 ---
 
@@ -254,6 +289,6 @@ paike-pilot/
 ---
 
 ## 9. 演进路线（预留但不实现）
-- 调课协商：timetable 增加 version/change_request 表。
+- 调课协商：在 schedule_runs 之上增加 change_request / 局部改格审批。
 - 教室维度：constraints 增加 room 类型，搜索空间加一维。
 - 软约束权重化：constraints.hard=0 + weight，打分函数插件化。

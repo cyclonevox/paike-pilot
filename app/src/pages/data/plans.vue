@@ -37,7 +37,7 @@
 <script setup>
 import { ref, computed } from 'vue'
 import { onShow } from '@dcloudio/uni-app'
-import { api } from '@/api/client.js'
+import { api, writeViaTool } from '@/api/client.js'
 
 const list = ref([])
 const classes = ref([])
@@ -96,7 +96,7 @@ async function load() {
 
 async function add() {
 	try {
-		await api.createPlan({ ...sel.value })
+		await writeViaTool('upsert_plan', { ...sel.value })
 		sel.value = { class_id: null, course_id: null, teacher_id: null, weekly_count: 4 }
 		load()
 	} catch (e) {
@@ -111,7 +111,7 @@ function remove(p) {
 		success: async (r) => {
 			if (!r.confirm) return
 			try {
-				await api.deletePlan(p.id)
+				await writeViaTool('delete_plan', { id: p.id })
 				load()
 			} catch (e) {
 				uni.showToast({ title: e.message, icon: 'none' })

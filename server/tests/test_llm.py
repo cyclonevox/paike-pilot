@@ -46,10 +46,46 @@ def test_prompt_contains_roster_and_settings():
     captured = {}
     llm.parse_constraints("测试", CONTEXT,
                           transport=_mock_transport(fixtures.CHAT_MOCK_LLM_JSON, captured))
-    user_msg = captured["messages"][1]["content"]
+    user_msg = captured["messages"][-1]["content"]
     assert "王志强" in user_msg and "三年级1班" in user_msg and "体育" in user_msg
     assert "5-8" in user_msg  # 下午节次映射告知 LLM
     assert captured["messages"][0]["role"] == "system"
+
+
+def test_history_is_passed_to_transport():
+    """多轮：history 插在 system 与本轮 user 之间，供追问/修正。"""
+    captured = {}
+    history = [
+        {"role": "user", "content": "张建国周五下午不排课"},
+        {"role": "assistant", "content": "张建国 周五第5-8节 不排课"},
+    ]
+    llm.parse_constraints(
+        "改成周四", CONTEXT, history=history,
+        transport=_mock_transport(fixtures.CHAT_MOCK_LLM_JSON, captured))
+    roles = [m["role"] for m in captured["messages"]]
+    assert roles[:4] == ["system", "user", "assistant", "user"]
+    assert "改成周四" in captured["messages"][-1]["content"]
+    assert "张建国周五下午不排课" in captured["messages"][1]["content"]
+
+
+def test_chat_parse_api_accepts_history(client, seeded, monkeypatch):
+    captured = {}
+
+    def fake(messages):
+        captured["messages"] = messages
+        return json.dumps(fixtures.CHAT_MOCK_LLM_JSON, ensure_ascii=False)
+
+    monkeypatch.setattr(llm, "_default_transport", fake)
+    r = client.post("/api/chat/parse", json={
+        "message": "改成周四",
+        "history": [
+            {"role": "user", "content": "王志强周五下午不排课"},
+            {"role": "assistant", "content": "王志强周五第5-8节不排课"},
+        ],
+    })
+    assert r.status_code == 200
+    assert any(m["role"] == "assistant" for m in captured["messages"])
+    assert "改成周四" in captured["messages"][-1]["content"]
 
 
 def test_unknown_teacher_goes_to_questions():
@@ -105,6 +141,40 @@ def test_course_label_resolves():
     draft = llm.parse_constraints("三年级2班体育固定周二第5节", CONTEXT,
                                   transport=_mock_transport(reply, {}))
     assert draft["understood"] is True
+    assert draft["constraints"][0]["course_id"] == 2
+
+
+def test_course_unavailable_maps_from_llm():
+    reply = {
+        "understood": True,
+        "summary": "体育不上午",
+        "questions": [],
+        "constraints": [{
+            "type": "course_unavailable", "course": "三年级·体育",
+            "day": None, "period_start": 1, "period_end": 4,
+        }],
+    }
+    draft = llm.parse_constraints("体育不要排在上午", CONTEXT,
+                                  transport=_mock_transport(reply, {}))
+    assert draft["understood"] is True
+    c = draft["constraints"][0]
+    assert c["type"] == "course_unavailable"
+    assert c["course_id"] == 2
+    assert c["class_id"] is None
+    assert (c["period_start"], c["period_end"]) == (1, 4)
+
+
+def test_course_unavailable_with_class():
+    reply = {
+        "understood": True, "summary": "", "questions": [],
+        "constraints": [{
+            "type": "course_unavailable", "course": "三年级·体育",
+            "class": "三年级1班", "day": 5, "period_start": 5, "period_end": 8,
+        }],
+    }
+    draft = llm.parse_constraints("三年级1班体育周五下午不排", CONTEXT,
+                                  transport=_mock_transport(reply, {}))
+    assert draft["constraints"][0]["class_id"] == 1
     assert draft["constraints"][0]["course_id"] == 2
 
 

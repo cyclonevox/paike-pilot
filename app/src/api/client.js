@@ -9,18 +9,62 @@ const DEFAULT_BASE = ''
 const DEFAULT_BASE = 'http://localhost:8000'
 // #endif
 
+function isLoopbackHost(host) {
+	return !host || host === 'localhost' || host === '127.0.0.1' || host === '::1'
+}
+
+function isLoopbackBase(url) {
+	if (!url) return true
+	try {
+		const u = new URL(url, 'http://localhost')
+		return isLoopbackHost(u.hostname)
+	} catch {
+		return false
+	}
+}
+
+/** H5 手机局域网：localStorage 里若残留 localhost，会指到手机自己，数据全挂。 */
+function resolveBase(raw) {
+	const cleaned = (raw || '').replace(/\/+$/, '')
+	// #ifdef H5
+	if (typeof window !== 'undefined') {
+		const pageHost = window.location.hostname
+		// 用局域网 IP/域名打开页面时，强制丢掉 loopback 基址 → 走同源 /api（vite/nginx 反代）
+		if (!isLoopbackHost(pageHost) && isLoopbackBase(cleaned)) {
+			if (cleaned) {
+				try { uni.removeStorageSync(BASE_KEY) } catch (_) { /* ignore */ }
+			}
+			return ''
+		}
+	}
+	// #endif
+	return cleaned || DEFAULT_BASE
+}
+
 export function getBase() {
 	const saved = uni.getStorageSync(BASE_KEY)
-	if (typeof saved === 'string' && saved.trim()) {
-		return saved.replace(/\/+$/, '')
-	}
-	return DEFAULT_BASE
+	const raw = typeof saved === 'string' && saved.trim() ? saved.trim() : ''
+	return resolveBase(raw)
 }
 
 export function setBase(url) {
 	const cleaned = (url || '').replace(/\/+$/, '')
 	if (cleaned) uni.setStorageSync(BASE_KEY, cleaned)
 	else uni.removeStorageSync(BASE_KEY)
+}
+
+/** 设置页提示用：当前实际会打到哪里 */
+export function describeBase() {
+	const b = getBase()
+	if (!b) {
+		// #ifdef H5
+		if (typeof window !== 'undefined') {
+			return `同源 ${window.location.origin}/api`
+		}
+		// #endif
+		return '同源 /api'
+	}
+	return b
 }
 
 function req(method, path, data) {
@@ -44,6 +88,8 @@ function req(method, path, data) {
 export const api = {
 	health: () => req('GET', '/api/health'),
 	summary: () => req('GET', '/api/meta/summary'),
+	entityCatalog: () => req('GET', '/api/meta/entities'),
+	viewCatalog: () => req('GET', '/api/meta/views'),
 	// 老师
 	listTeachers: () => req('GET', '/api/teachers'),
 	createTeacher: (d) => req('POST', '/api/teachers', d),
@@ -66,17 +112,25 @@ export const api = {
 	deletePlan: (id) => req('DELETE', `/api/plans/${id}`),
 	// 约束
 	listConstraints: () => req('GET', '/api/constraints'),
+	constraintCatalog: () => req('GET', '/api/constraints/catalog'),
 	createConstraint: (d) => req('POST', '/api/constraints', d),
 	bulkConstraints: (list) => req('POST', '/api/constraints/bulk', list),
 	updateConstraint: (id, d) => req('PUT', `/api/constraints/${id}`, d),
 	deleteConstraint: (id) => req('DELETE', `/api/constraints/${id}`),
+	// 工具总线
+	listTools: () => req('GET', '/api/tools'),
+	toolsPlan: (d) => req('POST', '/api/tools/plan', d),
+	toolsCommit: (d) => req('POST', '/api/tools/commit', d),
 	// 设置
 	getSettings: () => req('GET', '/api/settings'),
 	putSettings: (d) => req('PUT', '/api/settings', d),
-	// 对话排课
-	chatParse: (message) => req('POST', '/api/chat/parse', { message }),
+	// 对话排课（history：本页会话的先前 user/assistant 文本，无服务端 session）
+	chatParse: (message, history = []) =>
+		req('POST', '/api/chat/parse', { message, history }),
 	// 排课
 	runSchedule: (d = {}) => req('POST', '/api/schedule/run', d),
+	listScheduleRuns: () => req('GET', '/api/schedule/runs'),
+	revertSchedule: (run_id) => req('POST', '/api/schedule/revert', { run_id }),
 	getSchedule: (params) => req('GET', `/api/schedule?${params}`),
 }
 
@@ -96,16 +150,80 @@ export function describeConstraint(c) {
 	const span = c.period_start
 		? `第${c.period_start}${c.period_end && c.period_end !== c.period_start ? '-' + c.period_end : ''}节`
 		: ''
+	const course = c.course_label || c.course_name || ''
+	const groupNames = (c.teacher_names && c.teacher_names.length)
+		? c.teacher_names.join('、')
+		: ((c.payload && c.payload.teacher_ids) || []).join(',')
 	switch (c.type) {
 		case 'teacher_unavailable':
 			return `${c.teacher_name || ''} ${day}${span} 不排课`
 		case 'class_unavailable':
 			return `${c.class_name || ''} ${day}${span} 不排任何课`
 		case 'plan_fixed':
-			return `${c.class_name || ''}的${c.course_name || ''} 固定在${day}第${c.period_start}节`
+			return `${c.class_name || ''}的${course} 固定在${day}第${c.period_start}节`
 		case 'teacher_max_per_day':
 			return `${c.teacher_name || ''} 每天最多 ${c.value} 节课`
+		case 'course_unavailable':
+			return c.class_name
+				? `${c.class_name}的${course} ${day}${span} 不排`
+				: `${course} ${day}${span} 不排`
+		case 'teachers_same_slot':
+			return `${groupNames || '多位老师'} 同堂（占用格相同）`
+		case 'teachers_mutex':
+			return `${groupNames || '多位老师'} 互斥（不能同时上课）`
 		default:
 			return c.type
 	}
+}
+
+const TOOL_LABELS = {
+	upsert_constraint: '添加约束',
+	upsert_teacher: '添加/更新老师',
+	upsert_class: '添加/更新班级',
+	upsert_course: '添加/更新课程',
+	upsert_plan: '添加/更新授课计划',
+	delete_teacher: '删除老师',
+	delete_class: '删除班级',
+	delete_course: '删除课程',
+	delete_plan: '删除授课计划',
+	delete_constraint: '删除约束',
+	run_schedule: '执行排课',
+	revert_schedule: '回退课表版本',
+}
+
+/** 工具草案 → 人类可读一行 */
+export function describeToolDraft(d) {
+	if (!d || !d.name) return ''
+	const a = d.args || {}
+	const label = TOOL_LABELS[d.name] || d.name
+	if (d.name === 'upsert_constraint') {
+		return `${label}：${describeConstraint(a)}`
+	}
+	if (d.name.startsWith('upsert_')) {
+		const bits = [a.name, a.grade, a.subject, a.weekly_count != null ? `每周${a.weekly_count}节` : '']
+			.filter(Boolean)
+		if (a.class_id || a.course_id || a.teacher_id) {
+			bits.push(`班#${a.class_id || '?'} 课#${a.course_id || '?'} 师#${a.teacher_id || '?'}`)
+		}
+		return `${label}${bits.length ? '：' + bits.join(' · ') : ''}`
+	}
+	if (d.name.startsWith('delete_')) {
+		return `${label}：id=${a.id}`
+	}
+	if (d.name === 'revert_schedule') return `${label}：${a.run_id || ''}`
+	return label
+}
+
+/** 统一写路径：经 tools/commit（与对话确认卡同源） */
+export async function commitDrafts(drafts) {
+	const r = await api.toolsCommit({ drafts })
+	if (!r || !r.ok) {
+		const err = ((r && r.results) || []).find((x) => !x.ok)
+		throw new Error((err && err.error) || '提交失败')
+	}
+	return r
+}
+
+export function writeViaTool(name, args) {
+	return commitDrafts([{ name, args }])
 }

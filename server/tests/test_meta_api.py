@@ -92,6 +92,23 @@ def test_cascade_delete_teacher(client, seeded):
     assert all(e["teacher_id"] != tid for e in entries)
 
 
+def test_course_unavailable_api_and_schedule(client, seeded):
+    """手工锁定课程禁用时段 → 重排后课表无上午体育。"""
+    ids = seeded
+    pe = ids["courses"]["三年级·体育"]
+    r = client.post("/api/constraints", json={
+        "type": "course_unavailable", "course_id": pe, "class_id": None,
+        "day": None, "period_start": 1, "period_end": 4, "locked": True,
+    })
+    assert r.status_code == 201
+    assert client.post("/api/schedule/run").status_code == 200
+    for cid in ids["classes"].values():
+        entries = client.get("/api/schedule", params={"class_id": cid}).json()["entries"]
+        for e in entries:
+            if e["course_id"] == pe:
+                assert e["period"] >= 5, e
+
+
 def test_delete_plan_cascades_plan_fixed(client, seeded):
     """删除授课计划时，引用它的 plan_fixed 约束必须一并清理（防悬空约束）。"""
     ids = seeded

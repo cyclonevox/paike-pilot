@@ -6,5 +6,5 @@ cd "$(dirname "$0")/.."
 echo "--> npm run build:h5"
 (cd app && npm run build:h5 2>&1 | tail -3)
 
-echo "--> 页面文件与 API 路径一致性"
+echo "--> 页面/API 路径 + H5 局域网基址契约"
 server/.venv/bin/python harness/check_frontend.py
