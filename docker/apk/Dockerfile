@@ -8,12 +8,13 @@ RUN npm ci --registry=https://registry.npmmirror.com
 COPY app/ ./
 RUN npm run build:h5
 
-# beevelop 已改用 CalVer（vYYYY.MM.MICRO），旧标签 v11.1.0 已下线
+# beevelop 已改用 CalVer（vYYYY.MM.MICRO），旧标签 v11.1.0 已下线。
+# 镜像自带 Build Tools 35.0.0；cordova-android@15 要 36.0.0 会炸，故钉 14.x。
 FROM beevelop/cordova:v2025.08.3 AS cordova
 WORKDIR /work
 RUN cordova create paike-shell com.paike.pilot "排课副驾" \
     && cd paike-shell \
-    && cordova platform add android
+    && cordova platform add android@14.0.1
 
 COPY --from=h5 /src/dist/build/h5/ /work/paike-shell/www/
 WORKDIR /work/paike-shell
