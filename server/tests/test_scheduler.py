@@ -27,7 +27,7 @@ def test_single_plan_all_placed():
     slots = {(e["day"], e["period"]) for e in r["placements"]}
     assert len(slots) == 5  # 无重叠
     days_used = {e["day"] for e in r["placements"]}
-    assert len(days_used) == 5  # 课程分散：每天 1 节（INV-10 的自然结果）
+    assert len(days_used) == 5  # 启发式均匀：无约束时仍倾向打散到不同天
 
 
 def test_teacher_fully_unavailable_goes_unplaced():
@@ -59,7 +59,7 @@ def test_deterministic_same_seed():
 
 
 def test_over_capacity_partial_unplaced():
-    # 45 节 > 5 天 × 8 节 = 40 格（weekly_count > days，INV-10 放宽允许同日多节）
+    # 45 节 > 5 天 × 8 节 = 40 格
     r = scheduler.solve([_plan(1, n=45)], [], SETTINGS)
     assert len(r["placements"]) == 40
     assert r["unplaced"][0]["missing"] == 5
@@ -106,3 +106,86 @@ def test_teacher_max_per_day_respected():
     from collections import Counter
     per_day = Counter(e["day"] for e in r["placements"])
     assert all(n <= 2 for n in per_day.values())
+
+
+def _consecutive_runs(placements: list[dict], class_id: int, course_id: int, size: int) -> int:
+    from collections import defaultdict
+    by_day: dict[int, set[int]] = defaultdict(set)
+    for e in placements:
+        if e["class_id"] == class_id and e["course_id"] == course_id:
+            by_day[e["day"]].add(e["period"])
+    found = 0
+    for ps in by_day.values():
+        used: set[int] = set()
+        for p in sorted(ps):
+            if p in used:
+                continue
+            run = list(range(p, p + size))
+            if all(x in ps and x not in used for x in run):
+                used.update(run)
+                found += 1
+    return found
+
+
+def test_plan_block_places_consecutive():
+    cons = [{
+        "type": "plan_block", "hard": 1,
+        "class_id": 1, "course_id": 1, "value": 2,
+        "payload": {"min_blocks": 1},
+    }]
+    r = scheduler.solve([_plan(1, n=4)], cons, SETTINGS, seed=4)
+    assert r["unplaced"] == []
+    assert len(r["placements"]) == 4
+    assert _consecutive_runs(r["placements"], 1, 1, 2) >= 1
+
+
+def test_plan_block_overflow_raises():
+    cons = [{
+        "type": "plan_block", "hard": 1,
+        "class_id": 1, "course_id": 1, "value": 2,
+        "payload": {"min_blocks": 3},
+    }]
+    with pytest.raises(scheduler.BlockInfeasibleError):
+        scheduler.solve([_plan(1, n=4)], cons, SETTINGS)
+
+
+def test_mutex_counts_every_block_cell():
+    """连堂的每一格都计入互斥占用。"""
+    plans = [_plan(1, cid=1, course=1, tid=1, n=2), _plan(2, cid=2, course=2, tid=2, n=2)]
+    cons = [
+        {
+            "type": "plan_block", "hard": 1,
+            "class_id": 1, "course_id": 1, "value": 2,
+            "payload": {"min_blocks": 1},
+        },
+        {
+            "type": "teachers_mutex", "hard": 1,
+            "payload": {"teacher_ids": [1, 2]},
+        },
+    ]
+    r = scheduler.solve(plans, cons, SETTINGS, seed=5)
+    assert r["unplaced"] == []
+    busy1 = {(e["day"], e["period"]) for e in r["placements"] if e["teacher_id"] == 1}
+    busy2 = {(e["day"], e["period"]) for e in r["placements"] if e["teacher_id"] == 2}
+    assert not (busy1 & busy2)
+    assert _consecutive_runs(r["placements"], 1, 1, 2) >= 1
+    assert len(busy1) == 2
+
+
+def test_same_slot_disjoint_availability_unplaced_not_illegal():
+    """甲只能第 1 节、乙只能第 2 节：同堂无解，不得产出占用不一致。"""
+    plans = [_plan(1, cid=1, course=1, tid=1, n=1), _plan(2, cid=2, course=2, tid=2, n=1)]
+    cons = [
+        {"type": "teachers_same_slot", "hard": 1, "payload": {"teacher_ids": [1, 2]}},
+        {"type": "teacher_unavailable", "hard": 1, "teacher_id": 1,
+         "day": None, "period_start": 2, "period_end": 8},
+        {"type": "teacher_unavailable", "hard": 1, "teacher_id": 2,
+         "day": None, "period_start": 1, "period_end": 1},
+        {"type": "teacher_unavailable", "hard": 1, "teacher_id": 2,
+         "day": None, "period_start": 3, "period_end": 8},
+    ]
+    r = scheduler.solve(plans, cons, SETTINGS, seed=1)
+    busy1 = {(e["day"], e["period"]) for e in r["placements"] if e["teacher_id"] == 1}
+    busy2 = {(e["day"], e["period"]) for e in r["placements"] if e["teacher_id"] == 2}
+    assert busy1 == busy2
+    assert sum(u["missing"] for u in r["unplaced"]) == 2

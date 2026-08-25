@@ -1,7 +1,7 @@
 [tool.ruff]
 line-length = 100
 target-version = "py312"
-extend-exclude = [".tools", "server/.venv", "app/node_modules", "app/dist"]
+extend-exclude = [".tools", "server/.venv"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "W"]

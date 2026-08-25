@@ -1,6 +1,6 @@
 """主数据实体目录：validate / llm 片段 / UI schema 的单一事实来源。
 
-扩实体字段 = 在此登记；工具总线与 DynamicEntityForm 同源。
+扩实体字段 = 在此登记；工具总线与 schema 同源。
 禁止运行时发明新物理表。
 """
 from __future__ import annotations

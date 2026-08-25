@@ -37,6 +37,8 @@
    同堂：{"type":"teachers_same_slot","teachers":["张建国","李秀兰"],"courses":["三年级·音乐"],"note":"原文"}（可选 courses/classes/plan_ids 与 day+节次窗作 scope；全省略=整周全部课；scope 内周课时合计须相同；占用格集合在 scope 内相等）
 7. 老师互斥（不能同时上课）（teachers_mutex）
    互斥：{"type":"teachers_mutex","teachers":["王志强","赵敏"],"day":null,"period_start":1,"period_end":4,"note":"原文"}（可选 courses/classes/plan_ids 与时段窗作 scope；全省略=整周全部课；仅在 scope 内不得同格）
+8. 连堂（同日连续节）（plan_block）
+   连堂：{"type":"plan_block","class":"班级名","course":"课程名","value":2,"min_blocks":1,"note":"原文"}（value=每次连续节数，min_blocks=至少几次；占用计 value×次数）
 
 ## 主数据工具（与 entity catalog 同源）
 1. 老师（teacher）
@@ -75,6 +77,8 @@
    → `teachers_mutex` + 上午节次窗（`period_start`/`period_end`）；不填窗=整周互斥
 8. 「王老师和赵老师不能同时上课」
    → `teachers_mutex`（无 scope）
+9. 「三年级1班数学每周要有一节两连堂」
+   → `plan_block`（value=2, min_blocks=1）；占用计 2 节，剩余周课时仍排单节
 
 ## 可用工具（后端 Tool 总线）
 - 读：list_entities / list_constraints / get_schedule / list_runs

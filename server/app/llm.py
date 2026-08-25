@@ -264,6 +264,7 @@ def _normalize(raw: dict, context: dict) -> dict:
             "course_unavailable": ["course_id", "period_start"],
             "teachers_same_slot": [],
             "teachers_mutex": [],
+            "plan_block": ["class_id", "course_id", "value"],
         }
         for f in need_map.get(item["type"], []):
             if item[f] is None:
@@ -271,6 +272,13 @@ def _normalize(raw: dict, context: dict) -> dict:
         if item["type"] in ("teachers_same_slot", "teachers_mutex"):
             if len((item.get("payload") or {}).get("teacher_ids") or []) < 2:
                 problems.append(f"第{i}条：至少需要 2 位老师")
+        if item["type"] == "plan_block":
+            payload = dict(item.get("payload") or {})
+            mb = c.get("min_blocks")
+            if mb is None and isinstance(c.get("payload"), dict):
+                mb = c["payload"].get("min_blocks")
+            payload["min_blocks"] = int(mb) if mb is not None else 1
+            item["payload"] = payload
 
         if problems:
             out["questions"].extend(problems)

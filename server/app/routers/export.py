@@ -1,4 +1,4 @@
-"""课表导出：xlsx 下载（小程序/App 内可直接打开或转发微信群）。"""
+"""课表导出：xlsx 下载（可转发微信群或给后续 UI 使用）。"""
 import sqlite3
 
 from fastapi import APIRouter, Depends, Response

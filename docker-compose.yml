@@ -1,4 +1,4 @@
-# 本地 / 服务器一键起：后端 API + H5（nginx 反代 /api）
+# 排课工具 API
 # 用法：docker compose up --build
 services:
   api:
@@ -11,26 +11,12 @@ services:
       - "8000:8000"
     volumes:
       - paike-data:/data
-      # 可选：挂本机 OpenCode 凭据给容器用（只读）
       - ${HOME}/.local/share/opencode:/root/.local/share/opencode:ro
     environment:
       PAIKE_DATA_DIR: /data
-      # 也可改挂 server/.env；显式 Key 优先于 OpenCode 自动发现
       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
       DEEPSEEK_BASE_URL: ${DEEPSEEK_BASE_URL:-}
       DEEPSEEK_MODEL: ${DEEPSEEK_MODEL:-}
-    restart: unless-stopped
-
-  h5:
-    build:
-      context: .
-      dockerfile: docker/h5/Dockerfile
-    image: paike-pilot-h5:local
-    container_name: paike-h5
-    ports:
-      - "8080:80"
-    depends_on:
-      - api
     restart: unless-stopped
 
 volumes:

@@ -190,6 +190,54 @@ CASES: list[PrimitiveCase] = [
         max_backtracks=30000,
     ),
     PrimitiveCase(
+        id="same_slot_unsat",
+        status="active",
+        summary="甲只能第1节、乙只能第2节 → 同堂无解，占用须一致（可都空）",
+        plans=[_plan(1, 1, 1, 1, n=1), _plan(2, 2, 2, 2, n=1)],
+        constraint_rows=[
+            {
+                "type": "teachers_same_slot", "hard": 1,
+                "payload": {"teacher_ids": [1, 2]},
+            },
+            {
+                "type": "teacher_unavailable", "hard": 1, "teacher_id": 1,
+                "day": None, "period_start": 2, "period_end": 8,
+            },
+            {
+                "type": "teacher_unavailable", "hard": 1, "teacher_id": 2,
+                "day": None, "period_start": 1, "period_end": 1,
+            },
+            {
+                "type": "teacher_unavailable", "hard": 1, "teacher_id": 2,
+                "day": None, "period_start": 3, "period_end": 8,
+            },
+        ],
+        expect_unplaced_empty=False,
+        seed=1,
+    ),
+    PrimitiveCase(
+        id="block_size2_ok",
+        status="active",
+        summary="每周 4 节含至少 1 次两连堂",
+        plans=[_plan(1, 1, 1, 1, n=4)],
+        constraint_rows=[{
+            "type": "plan_block", "hard": 1,
+            "class_id": 1, "course_id": 1, "value": 2,
+            "payload": {"min_blocks": 1},
+        }],
+        seed=4,
+    ),
+    PrimitiveCase(
+        id="block_size2_violate",
+        status="active",
+        summary="有课时但无连续两节 → Block FAIL",
+        violate_placements=[
+            {"teacher_id": 1, "class_id": 1, "course_id": 1, "id": 1, "day": 1, "period": 1},
+            {"teacher_id": 1, "class_id": 1, "course_id": 1, "id": 1, "day": 2, "period": 1},
+        ],
+        violate_effects_factory=lambda: [ir.Block(1, 1, 2, 1)],
+    ),
+    PrimitiveCase(
         id="bound_max_only", status="planned", summary="Bound 仅 max",
         planned_note="见 docs/PRIMITIVES.md §3.3"),
     PrimitiveCase(
@@ -204,9 +252,6 @@ CASES: list[PrimitiveCase] = [
     PrimitiveCase(
         id="bound_with_scope", status="planned", summary="Bound + RelScope",
         planned_note="见 docs/PRIMITIVES.md §3.3"),
-    PrimitiveCase(
-        id="block_size2", status="planned", summary="Block size=2",
-        planned_note="见 docs/PRIMITIVES.md §3.4"),
     PrimitiveCase(
         id="isolated_no_adjacent", status="planned", summary="Isolated",
         planned_note="见 docs/PRIMITIVES.md §3.4"),

@@ -42,7 +42,7 @@ CREATE TABLE IF NOT EXISTS constraints (
   type TEXT NOT NULL CHECK (type IN
     ('teacher_unavailable', 'class_unavailable', 'plan_fixed',
      'teacher_max_per_day', 'course_unavailable',
-     'teachers_same_slot', 'teachers_mutex')),
+     'teachers_same_slot', 'teachers_mutex', 'plan_block')),
   teacher_id INTEGER REFERENCES teachers(id) ON DELETE CASCADE,
   class_id  INTEGER REFERENCES classes(id)  ON DELETE CASCADE,
   course_id INTEGER REFERENCES courses(id)  ON DELETE CASCADE,
@@ -123,6 +123,7 @@ def init_db(db_path: Path | None = None) -> None:
         _migrate_courses_grade(conn)
         _migrate_constraints_course_unavailable(conn)
         _migrate_constraints_ir_types(conn)
+        _migrate_constraints_plan_block(conn)
         _migrate_schedule_runs(conn)
         for k, v in DEFAULT_SETTINGS.items():
             conn.execute(
@@ -302,6 +303,55 @@ def _migrate_constraints_ir_types(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA foreign_keys = ON")
 
 
+def _migrate_constraints_plan_block(conn: sqlite3.Connection) -> None:
+    """扩展 constraints.type 枚举：plan_block（连堂）。"""
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='constraints'"
+    ).fetchone()
+    if not row or not row[0] or "plan_block" in row[0]:
+        return
+    cols_old = _table_columns(conn, "constraints")
+    conn.execute("PRAGMA foreign_keys = OFF")
+    conn.execute("""
+        CREATE TABLE constraints_new (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          type TEXT NOT NULL CHECK (type IN
+            ('teacher_unavailable', 'class_unavailable', 'plan_fixed',
+             'teacher_max_per_day', 'course_unavailable',
+             'teachers_same_slot', 'teachers_mutex', 'plan_block')),
+          teacher_id INTEGER REFERENCES teachers(id) ON DELETE CASCADE,
+          class_id  INTEGER REFERENCES classes(id)  ON DELETE CASCADE,
+          course_id INTEGER REFERENCES courses(id)  ON DELETE CASCADE,
+          day INTEGER,
+          period_start INTEGER,
+          period_end INTEGER,
+          value INTEGER,
+          payload TEXT,
+          hard INTEGER NOT NULL DEFAULT 1,
+          locked INTEGER NOT NULL DEFAULT 0,
+          note TEXT,
+          source TEXT NOT NULL DEFAULT 'manual',
+          created_at TEXT DEFAULT (datetime('now', 'localtime'))
+        )
+    """)
+    base = (
+        "id, type, teacher_id, class_id, course_id, day, period_start, period_end, "
+        "value, hard, locked, note, source, created_at"
+    )
+    if "payload" in cols_old:
+        conn.execute(
+            f"INSERT INTO constraints_new ({base}, payload) "
+            f"SELECT {base}, payload FROM constraints"
+        )
+    else:
+        conn.execute(
+            f"INSERT INTO constraints_new ({base}) SELECT {base} FROM constraints"
+        )
+    conn.execute("DROP TABLE constraints")
+    conn.execute("ALTER TABLE constraints_new RENAME TO constraints")
+    conn.execute("PRAGMA foreign_keys = ON")
+
+
 def _migrate_constraints_course_unavailable(conn: sqlite3.Connection) -> None:
     """旧库 constraints.type CHECK 无 course_unavailable → 重建表以扩展枚举。"""
     row = conn.execute(
@@ -403,7 +453,7 @@ def _migrate_courses_grade(conn: sqlite3.Connection) -> None:
 @contextmanager
 def connect(db_path: Path | None = None):
     # FastAPI 对 sync yield 依赖会在不同线程做 enter/exit；默认 check_same_thread
-    # 会在并发请求（如对话 onShow 并行拉 summary+constraints）时 500。
+    # 会在并发请求时 500。
     conn = sqlite3.connect(db_path or config.DB_PATH, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")

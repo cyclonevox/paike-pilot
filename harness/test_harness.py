@@ -27,7 +27,7 @@ def test_fixtures_matches_e2e_script_assumptions():
     """e2e 剧本前提：李秀兰周三全禁后语文仍有解（每班语文节数 ≤ 剩余天数）。"""
     chinese = fixtures.PLAN_TEMPLATE[1]
     assert chinese[0] == "语文" and chinese[1] == "李秀兰"
-    assert chinese[2] <= 4, "语文周节数必须 ≤ 4（周三禁用后剩 4 天，INV-10 每天最多 1 节）"
+    assert chinese[2] <= 4, "语文周节数必须 ≤ 4（周三禁用后剩 4 天容量）"
     # mock 的 chat 约束必须与 fixtures 消息语义一致
     c = fixtures.CHAT_MOCK_LLM_JSON["constraints"][0]
     assert c["teacher"] == "王志强" and c["day"] == 5

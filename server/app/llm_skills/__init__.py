@@ -68,6 +68,8 @@ def build_scheduling_skill() -> str:
    → `teachers_mutex` + 上午节次窗（`period_start`/`period_end`）；不填窗=整周互斥
 8. 「王老师和赵老师不能同时上课」
    → `teachers_mutex`（无 scope）
+9. 「三年级1班数学每周要有一节两连堂」
+   → `plan_block`（value=2, min_blocks=1）；占用计 2 节，剩余周课时仍排单节
 
 ## 可用工具（后端 Tool 总线）
 - 读：list_entities / list_constraints / get_schedule / list_runs

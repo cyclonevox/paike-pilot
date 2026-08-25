@@ -3,8 +3,6 @@ import json
 import sys
 from pathlib import Path
 
-import pytest
-
 ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT / "server"))
 
@@ -113,6 +111,7 @@ def test_skill_matches_catalog():
     text = llm_skills.build_scheduling_skill()
     assert "teachers_same_slot" in text
     assert "teachers_mutex" in text
+    assert "plan_block" in text
     assert constraint_catalog.llm_type_fragments() in text
     assert "禁止" in text and "timetable" in text
     assert "组合示例" in text
@@ -144,6 +143,35 @@ def test_llm_maps_same_slot_teachers():
     c = draft["constraints"][0]
     assert c["payload"]["teacher_ids"] == [1, 2]
     assert c["payload"]["course_ids"] == [9]
+
+
+def test_llm_maps_plan_block():
+    reply = {
+        "understood": True,
+        "summary": "一班数学两连堂",
+        "constraints": [{
+            "type": "plan_block",
+            "class": "三年级1班",
+            "course": "三年级·数学",
+            "value": 2,
+            "min_blocks": 1,
+            "note": "连堂",
+        }],
+        "questions": [],
+    }
+    ctx = {
+        "teachers": [],
+        "classes": [{"id": 1, "name": "三年级1班"}],
+        "courses": [{"id": 1, "name": "数学", "grade": "三年级", "label": "三年级·数学"}],
+        "settings": SETTINGS,
+    }
+    draft = llm.parse_constraints(
+        "连堂", ctx, transport=lambda m: json.dumps(reply, ensure_ascii=False))
+    assert draft["understood"]
+    c = draft["constraints"][0]
+    assert c["type"] == "plan_block"
+    assert c["class_id"] == 1 and c["course_id"] == 1 and c["value"] == 2
+    assert c["payload"]["min_blocks"] == 1
 
 
 def test_tools_plan_draft_then_commit(client, seeded):
@@ -179,6 +207,7 @@ def test_catalog_endpoint(client):
     assert r.status_code == 200
     types = {x["type"] for x in r.json()}
     assert "teachers_same_slot" in types and "course_unavailable" in types
+    assert "plan_block" in types
 
 
 def test_known_tools():

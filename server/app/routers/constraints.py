@@ -93,7 +93,7 @@ def _validate(conn: sqlite3.Connection, c: ConstraintIn) -> None:
 
 @router.get("/catalog")
 def constraint_catalog_schema():
-    """前端动态表单：类型 + 字段提示（与 LLM 同源）。"""
+    """类型 + 字段提示（与 LLM Skill 同源）。"""
     return constraint_catalog.ui_schema()
 
 

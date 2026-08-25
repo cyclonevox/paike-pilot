@@ -6,8 +6,8 @@ import re
 from pathlib import Path
 
 import pytest
+from app import constraint_catalog, scheduler
 
-from app import constraint_catalog, constraint_ir as ir, scheduler
 from harness import primitive_cases, primitives_registry, verify_effects
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -93,6 +93,8 @@ def test_meta_compile_only_active_types():
         {"type": "teacher_max_per_day", "hard": 1, "teacher_id": 1, "value": 2},
         {"type": "teachers_mutex", "hard": 1, "payload": {"teacher_ids": [1, 2]}},
         {"type": "teachers_same_slot", "hard": 1, "payload": {"teacher_ids": [1, 2]}},
+        {"type": "plan_block", "hard": 1, "class_id": 1, "course_id": 1,
+         "value": 2, "payload": {"min_blocks": 1}},
     ]
     active = primitives_registry.active_ir_class_names()
     for row in samples:

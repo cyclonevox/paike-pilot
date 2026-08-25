@@ -10,6 +10,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "server"))
 
 from app import config, llm  # noqa: E402
+
 from harness import fixtures  # noqa: E402
 
 CONTEXT = {

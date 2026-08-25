@@ -1,9 +1,7 @@
-"""排课引擎：约束满足求解。
+"""排课引擎：活动型约束满足求解。
 
-策略（ARCHITECTURE.md §4.2）：
-1. catalog.compile → IR effects；plan_fixed 预放置；
-2. 回溯搜索（MRV + 软约束打分 + 预算）；
-3. 预算耗尽 → 贪心 + unplaced（INV-4）。
+每条 plan 展开为若干活动（duration=1 单节，或 duration≥2 同日连堂）。
+一次 place 原子占连续格。LLM 不进入本模块。
 
 纯函数：不访问数据库。同 seed 同输入必得同输出。
 """
@@ -12,17 +10,26 @@ from __future__ import annotations
 import random
 from collections import defaultdict
 
-from . import constraint_catalog, constraint_ir as ir
+from . import constraint_catalog
+from . import constraint_ir as ir
 
 
 class FixedConflictError(Exception):
     """plan_fixed 预放置冲突（消息为人类可读中文）。"""
 
 
+class BlockInfeasibleError(Exception):
+    """连堂额度不足：K×size 超过剩余周课时。"""
+
+
+def _slots(day: int, period: int, duration: int) -> list[tuple[int, int]]:
+    return [(day, period + i) for i in range(duration)]
+
+
 def solve(plans: list[dict], constraints: list[dict], settings: dict,
           *, seed: int = 42, max_backtracks: int = 5000,
           names: dict[str, dict[int, str]] | None = None) -> dict:
-    """求解排课。constraints 为 locked 行；内部 compile 为 effects。"""
+    """求解排课。constraints 为 locked 行。"""
     days = int(settings.get("days_per_week", 5))
     periods = int(settings.get("periods_per_day", 8))
     names = names or {}
@@ -34,9 +41,9 @@ def solve(plans: list[dict], constraints: list[dict], settings: dict,
     course_unavail: dict[tuple, set] = defaultdict(set)
     teacher_cap: dict[int, int] = {}
     fixed_rules: dict[tuple, list] = defaultdict(list)
-    # (teacher_ids, scope)
     same_groups: list[tuple[frozenset[int], ir.TeacherRelScope]] = []
     mutex_groups: list[tuple[frozenset[int], ir.TeacherRelScope]] = []
+    blocks: dict[tuple[int, int], tuple[int, int]] = {}  # (class,course)->(size,K)
 
     for e in effects:
         if isinstance(e, ir.ForbidTeacher):
@@ -53,39 +60,29 @@ def solve(plans: list[dict], constraints: list[dict], settings: dict,
             same_groups.append((e.teacher_ids, e.scope))
         elif isinstance(e, ir.MutexTeachers):
             mutex_groups.append((e.teacher_ids, e.scope))
+        elif isinstance(e, ir.Block):
+            key = (e.class_id, e.course_id)
+            prev = blocks.get(key)
+            if prev and prev[0] != e.size:
+                raise BlockInfeasibleError(
+                    f"同一课程存在冲突的连堂长度 {prev[0]} 与 {e.size}")
+            k = e.min_blocks if prev is None else max(prev[1], e.min_blocks)
+            blocks[key] = (e.size, k)
 
     teacher_busy: dict[int, set] = defaultdict(set)
     class_busy: dict[int, set] = defaultdict(set)
     teacher_day_cnt: dict[int, dict] = defaultdict(lambda: defaultdict(int))
     class_day_cnt: dict[int, dict] = defaultdict(lambda: defaultdict(int))
-    class_course_days: dict[tuple, set] = defaultdict(set)
-    # 每位老师剩余待排课节数（含 fixed 已占）— 用于同堂「未完成」判断的全局配额仍保留
-    teacher_quota: dict[int, int] = defaultdict(int)
-    for p in plans:
-        teacher_quota[p["teacher_id"]] += p["weekly_count"]
-    teacher_placed_cnt: dict[int, int] = defaultdict(int)
-
-    # scope 内占用（与全局 teacher_busy 分离）
-    same_busy: list[dict[int, set]] = [
-        defaultdict(set) for _ in same_groups]
-    mutex_busy: list[dict[int, set]] = [
-        defaultdict(set) for _ in mutex_groups]
-    # 同堂：每位老师在实体 scope 内的课时数（不含时段窗；有窗则放置时强制落入窗）
+    same_busy: list[dict[int, set]] = [defaultdict(set) for _ in same_groups]
+    mutex_busy: list[dict[int, set]] = [defaultdict(set) for _ in mutex_groups]
     same_quota: list[dict[int, int]] = []
     for tids, scope in same_groups:
-        q: dict[int, int] = {tid: 0 for tid in tids}
+        q = {tid: 0 for tid in tids}
         for p in plans:
             if p["teacher_id"] in tids and scope.matches_entity(p):
                 q[p["teacher_id"]] += int(p["weekly_count"])
         same_quota.append(q)
-    same_placed: list[dict[int, int]] = [
-        defaultdict(int) for _ in same_groups]
-
-    def label(plan: dict) -> str:
-        cn = names.get("classes", {}).get(plan["class_id"], plan["class_id"])
-        kn = names.get("courses", {}).get(plan["course_id"], plan["course_id"])
-        tn = names.get("teachers", {}).get(plan["teacher_id"], plan["teacher_id"])
-        return f"{cn}·{kn}（{tn}）"
+    same_placed: list[dict[int, int]] = [defaultdict(int) for _ in same_groups]
 
     def course_slot_blocked(course_id: int, class_id: int, d: int, p: int) -> bool:
         if (d, p) in course_unavail.get((course_id, None), ()):
@@ -94,74 +91,39 @@ def solve(plans: list[dict], constraints: list[dict], settings: dict,
             return True
         return False
 
-    def mutex_blocked(les: dict, d: int, p: int) -> bool:
+    def mutex_cell_blocked(les: dict, d: int, p: int) -> bool:
         tid = les["teacher_id"]
         for i, (tids, scope) in enumerate(mutex_groups):
-            if tid not in tids:
-                continue
-            if not scope.matches(les, d, p):
+            if tid not in tids or not scope.matches(les, d, p):
                 continue
             for oid in tids:
                 if oid != tid and (d, p) in mutex_busy[i][oid]:
                     return True
         return False
 
-    def same_slot_blocked(les: dict, d: int, p: int) -> bool:
-        """同堂：scope 内最终占用格集合须相等。"""
-        tid = les["teacher_id"]
-        for i, (tids, scope) in enumerate(same_groups):
-            if tid not in tids:
-                continue
-            if not scope.matches_entity(les):
-                continue
-            if not scope.matches_slot(d, p):
-                return True  # 实体命中但落在窗外 → 禁止（强制进窗）
-            others = [oid for oid in tids if oid != tid]
-            others_slots: set = set()
-            for oid in others:
-                others_slots |= same_busy[i][oid]
-            finished = [
-                oid for oid in others
-                if same_placed[i][oid] >= same_quota[i].get(oid, 0)
-            ]
-            if finished:
-                target = set(same_busy[i][finished[0]])
-                for oid in finished[1:]:
-                    if set(same_busy[i][oid]) != target:
-                        return True
-                if (d, p) not in target:
-                    return True
-            if (d, p) not in others_slots and others_slots:
-                for oid in others:
-                    rem = same_quota[i].get(oid, 0) - same_placed[i][oid]
-                    if rem <= 0 and (d, p) not in same_busy[i][oid]:
-                        return True
-            rem_me = same_quota[i].get(tid, 0) - same_placed[i][tid]
-            if others_slots and (d, p) not in others_slots:
-                for oid in others:
-                    if (d, p) not in same_busy[i][oid]:
-                        if same_quota[i].get(oid, 0) - same_placed[i][oid] <= 0:
-                            return True
-                if rem_me <= 0:
-                    return True
-        return False
-
-    def can_place(les: dict, d: int, p: int) -> bool:
+    def cell_ok(les: dict, d: int, p: int) -> bool:
         tid, cid = les["teacher_id"], les["class_id"]
+        if not (1 <= d <= days and 1 <= p <= periods):
+            return False
         if (d, p) in teacher_busy[tid] or (d, p) in class_busy[cid]:
             return False
         if (d, p) in teacher_unavail.get(tid, ()) or (d, p) in class_unavail.get(cid, ()):
             return False
         if course_slot_blocked(les["course_id"], cid, d, p):
             return False
-        if mutex_blocked(les, d, p):
+        if mutex_cell_blocked(les, d, p):
             return False
-        if same_slot_blocked(les, d, p):
+        return True
+
+    def activity_cells_ok(les: dict, d: int, p: int) -> bool:
+        dur = les["duration"]
+        if p + dur - 1 > periods:
             return False
-        cap = teacher_cap.get(tid)
-        if cap is not None and teacher_day_cnt[tid][d] >= cap:
+        slots = _slots(d, p, dur)
+        if not all(cell_ok(les, dd, pp) for dd, pp in slots):
             return False
-        if les["weekly_count"] <= days and d in class_course_days[(cid, les["course_id"])]:
+        cap = teacher_cap.get(les["teacher_id"])
+        if cap is not None and teacher_day_cnt[les["teacher_id"]][d] + dur > cap:
             return False
         return True
 
@@ -182,27 +144,25 @@ def solve(plans: list[dict], constraints: list[dict], settings: dict,
                     same_busy[i][tid].discard((d, p))
                     same_placed[i][tid] -= 1
 
-    def place(les: dict, d: int, p: int) -> None:
+    def occupy(les: dict, d: int, p: int) -> None:
         tid = les["teacher_id"]
-        teacher_busy[tid].add((d, p))
-        class_busy[les["class_id"]].add((d, p))
-        teacher_day_cnt[tid][d] += 1
-        class_day_cnt[les["class_id"]][d] += 1
-        class_course_days[(les["class_id"], les["course_id"])].add(d)
-        teacher_placed_cnt[tid] += 1
+        for dd, pp in _slots(d, p, les["duration"]):
+            teacher_busy[tid].add((dd, pp))
+            class_busy[les["class_id"]].add((dd, pp))
+            _rel_touch(les, dd, pp, add=True)
+        teacher_day_cnt[tid][d] += les["duration"]
+        class_day_cnt[les["class_id"]][d] += les["duration"]
         les["day"], les["period"] = d, p
-        _rel_touch(les, d, p, add=True)
 
-    def unplace(les: dict) -> None:
+    def vacate(les: dict) -> None:
         tid = les["teacher_id"]
         d, p = les["day"], les["period"]
-        _rel_touch(les, d, p, add=False)
-        teacher_busy[tid].discard((d, p))
-        class_busy[les["class_id"]].discard((d, p))
-        teacher_day_cnt[tid][d] -= 1
-        class_day_cnt[les["class_id"]][d] -= 1
-        class_course_days[(les["class_id"], les["course_id"])].discard(d)
-        teacher_placed_cnt[tid] -= 1
+        for dd, pp in _slots(d, p, les["duration"]):
+            _rel_touch(les, dd, pp, add=False)
+            teacher_busy[tid].discard((dd, pp))
+            class_busy[les["class_id"]].discard((dd, pp))
+        teacher_day_cnt[tid][d] -= les["duration"]
+        class_day_cnt[les["class_id"]][d] -= les["duration"]
         les["day"] = les["period"] = None
 
     def same_slot_ok() -> bool:
@@ -210,66 +170,160 @@ def solve(plans: list[dict], constraints: list[dict], settings: dict,
             sets = [frozenset(same_busy[i][tid]) for tid in tids]
             if len(set(sets)) > 1:
                 return False
-            for tid in tids:
-                if same_placed[i][tid] != same_quota[i].get(tid, 0):
-                    return False
         return True
 
+    def _partner_class_key(act: dict, other: dict) -> tuple[int, int]:
+        ac, oc = act["class_id"], other["class_id"]
+        return (0 if oc > ac else 1, oc)
+
+    def lockstep_options(act: dict, d: int, p: int,
+                         unplaced: list[dict]) -> list[list[dict]] | None:
+        """同堂：同一起点可配对的伙伴束。None=此处不可放；[[]]=无需伙伴。"""
+        options: list[list[dict]] = [[]]
+        for i, (tids, scope) in enumerate(same_groups):
+            if act["teacher_id"] not in tids or not scope.matches_entity(act):
+                continue
+            for dd, pp in _slots(d, p, act["duration"]):
+                if not scope.matches_slot(dd, pp):
+                    return None
+            for oid in tids:
+                if oid == act["teacher_id"]:
+                    continue
+                rem = same_quota[i].get(oid, 0) - same_placed[i][oid]
+                nxt: list[list[dict]] = []
+                for extras in options:
+                    used = {id(x) for x in extras}
+                    busy_classes = {act["class_id"]} | {x["class_id"] for x in extras}
+                    cands = [
+                        a for a in unplaced
+                        if id(a) not in used and a is not act
+                        and a["teacher_id"] == oid
+                        and a["duration"] == act["duration"]
+                        and a["class_id"] not in busy_classes
+                        and scope.matches_entity(a)
+                        and activity_cells_ok(a, d, p)
+                    ]
+                    cands.sort(key=lambda a: _partner_class_key(act, a))
+                    if not cands:
+                        if rem <= 0:
+                            nxt.append(extras)
+                        elif all(
+                            (dd, pp) in same_busy[i][oid]
+                            for dd, pp in _slots(d, p, act["duration"])
+                        ):
+                            nxt.append(extras)
+                        continue
+                    if rem < act["duration"]:
+                        continue
+                    for cand in cands:
+                        nxt.append(extras + [cand])
+                options = nxt
+                if not options:
+                    return None
+        return options
+
+    def can_place(act: dict, d: int, p: int, unplaced: list[dict]) -> bool:
+        if not activity_cells_ok(act, d, p):
+            return False
+        return lockstep_options(act, d, p, unplaced) is not None
+
+    def place_bundle(act: dict, d: int, p: int, partners: list[dict]) -> None:
+        occupy(act, d, p)
+        for other in partners:
+            occupy(other, d, p)
+
+    def unplace_bundle(act: dict, partners: list[dict]) -> None:
+        for other in reversed(partners):
+            vacate(other)
+        vacate(act)
+
+    def candidates(act: dict, unplaced: list[dict]) -> list[tuple[int, int]]:
+        out = []
+        for d in range(1, days + 1):
+            for p in range(1, periods + 1):
+                if can_place(act, d, p, unplaced):
+                    out.append((d, p))
+        return out
+
+    def score(act: dict, d: int, p: int) -> float:
+        s = 0.0
+        # 启发式均匀：优先尚未占用的星期（非硬约束）
+        if class_day_cnt[act["class_id"]][d] == 0:
+            s += 2.0
+        s += 1.0 * (periods - class_day_cnt[act["class_id"]][d]) / periods
+        s += 1.0 * (periods - teacher_day_cnt[act["teacher_id"]][d]) / periods
+        tid = act["teacher_id"]
+        for i, (tids, scope) in enumerate(same_groups):
+            if tid not in tids or not scope.matches_entity(act):
+                continue
+            others: set = set()
+            for oid in tids:
+                if oid != tid:
+                    others |= same_busy[i][oid]
+            if (d, p) in others:
+                s += 8.0
+        s += rng.random() * 0.01
+        return s
+
+    def expand_activities() -> tuple[list[dict], list[dict]]:
+        """预放置 Fix；其余按 Block 切成活动。"""
+        placed: list[dict] = []
+        todo: list[dict] = []
+        for plan in plans:
+            key = (plan["class_id"], plan["course_id"])
+            pins = list(fixed_rules.get(key, []))
+            seen: set[tuple[int, int]] = set()
+            uniq = []
+            for dp in pins:
+                if dp not in seen:
+                    seen.add(dp)
+                    uniq.append(dp)
+            n_fixed = len(uniq)
+            rest = int(plan["weekly_count"]) - n_fixed
+            if rest < 0:
+                raise FixedConflictError(
+                    f"{plan['class_id']}/{plan['course_id']} 固定课多于周课时")
+            size, k = blocks.get(key, (1, 0))
+            if k and size >= 2 and k * size > rest:
+                raise BlockInfeasibleError(
+                    f"连堂需要 {k}×{size} 节，该课剩余仅 {rest} 节")
+            for d, p in uniq:
+                act = {**plan, "duration": 1, "day": None, "period": None}
+                if not activity_cells_ok(act, d, p):
+                    raise FixedConflictError(
+                        f"固定课冲突：班级{plan['class_id']} 课程{plan['course_id']} "
+                        f"周{d}第{p}节")
+                occupy(act, d, p)
+                placed.append(act)
+            n_block = k if size >= 2 else 0
+            for _ in range(n_block):
+                todo.append({**plan, "duration": size, "day": None, "period": None})
+            for _ in range(rest - n_block * (size if size >= 2 else 0)):
+                todo.append({**plan, "duration": 1, "day": None, "period": None})
+        return placed, todo
+
     def reset_state() -> None:
-        for m in (teacher_busy, class_busy, teacher_day_cnt, class_day_cnt,
-                  class_course_days, teacher_placed_cnt):
+        for m in (teacher_busy, class_busy, teacher_day_cnt, class_day_cnt):
             m.clear()
         for b in same_busy:
             b.clear()
         for b in mutex_busy:
             b.clear()
-        for p in same_placed:
-            p.clear()
+        for sp in same_placed:
+            sp.clear()
 
-    def expand_lessons() -> tuple[list[dict], list[dict]]:
-        fixed, todo = [], []
-        for plan in plans:
-            rules = fixed_rules.get((plan["class_id"], plan["course_id"]), [])
-            if len(rules) > plan["weekly_count"]:
-                raise FixedConflictError(
-                    f"{label(plan)}：固定 {len(rules)} 节超过每周 {plan['weekly_count']} 节")
-            for d, p in rules:
-                les = {**plan, "day": None, "period": None}
-                if not (1 <= d <= days and 1 <= p <= periods):
-                    raise FixedConflictError(f"{label(plan)}：固定到 周{d}第{p}节 超出时间范围")
-                if not can_place(les, d, p):
-                    raise FixedConflictError(
-                        f"{label(plan)}：无法固定到 周{d}第{p}节"
-                        "（与老师/班级占用或不可用约束冲突）")
-                place(les, d, p)
-                fixed.append(les)
-            for _ in range(plan["weekly_count"] - len(rules)):
-                todo.append({**plan, "day": None, "period": None})
-        return fixed, todo
-
-    def candidates(les: dict) -> list[tuple[int, int]]:
-        out = [(d, p) for d in range(1, days + 1) for p in range(1, periods + 1)
-               if can_place(les, d, p)]
-        return out
-
-    def score(les: dict, d: int, p: int) -> float:
-        s = 0.0
-        if d not in class_course_days[(les["class_id"], les["course_id"])]:
-            s += 4.0
-        s += 2.0 * (periods - class_day_cnt[les["class_id"]][d]) / periods
-        s += 1.0 * (periods - teacher_day_cnt[les["teacher_id"]][d]) / periods
-        tid = les["teacher_id"]
-        for i, (tids, scope) in enumerate(same_groups):
-            if tid not in tids or not scope.matches_entity(les):
+    def _out_cells(activities: list[dict]) -> list[dict]:
+        rows = []
+        for les in activities:
+            if les.get("day") is None:
                 continue
-            others_slots: set = set()
-            for oid in tids:
-                if oid != tid:
-                    others_slots |= same_busy[i][oid]
-            if (d, p) in others_slots:
-                s += 8.0
-        s += rng.random() * 0.01
-        return s
+            for dd, pp in _slots(les["day"], les["period"], les["duration"]):
+                rows.append({
+                    "plan_id": les["id"], "class_id": les["class_id"],
+                    "course_id": les["course_id"], "teacher_id": les["teacher_id"],
+                    "day": dd, "period": pp,
+                })
+        return rows
 
     budget = [max_backtracks]
 
@@ -278,7 +332,7 @@ def solve(plans: list[dict], constraints: list[dict], settings: dict,
             return same_slot_ok()
         best_i, best_cands = -1, None
         for i, les in enumerate(remaining):
-            cands = candidates(les)
+            cands = candidates(les, remaining)
             if best_cands is None or len(cands) < len(best_cands):
                 best_i, best_cands = i, cands
                 if not cands:
@@ -287,58 +341,94 @@ def solve(plans: list[dict], constraints: list[dict], settings: dict,
             return False
         les = remaining[best_i]
         best_cands.sort(key=lambda dp: -score(les, *dp))
-        rest = remaining[:best_i] + remaining[best_i + 1:]
+        rest0 = remaining[:best_i] + remaining[best_i + 1:]
         for d, p in best_cands:
-            if budget[0] <= 0:
-                return False
-            budget[0] -= 1
-            place(les, d, p)
-            if search(rest):
-                return True
-            unplace(les)
+            opts = lockstep_options(les, d, p, rest0)
+            if not opts:
+                continue
+            for partners in opts:
+                if budget[0] <= 0:
+                    return False
+                budget[0] -= 1
+                place_bundle(les, d, p, partners)
+                rest = [a for a in rest0 if a not in partners]
+                if search(rest):
+                    return True
+                unplace_bundle(les, partners)
         return False
 
-    fixed, todo = expand_lessons()
+    fixed, todo = expand_activities()
     if search(todo):
-        placed = fixed + todo
-        return {"placements": [_out(e) for e in placed], "unplaced": []}
+        return {"placements": _out_cells(fixed + todo), "unplaced": []}
 
     reset_state()
-    fixed, todo = expand_lessons()
-    todo.sort(key=lambda les: len(candidates(les)))
+    fixed, todo = expand_activities()
+    todo.sort(key=lambda les: (les["duration"] * -1, len(candidates(les, todo))))
     missing: dict[int, int] = defaultdict(int)
-    for les in todo:
-        cands = candidates(les)
+    still = list(todo)
+    for les in list(todo):
+        if les.get("day") is not None:
+            continue
+        cands = candidates(les, still)
         if cands:
-            d, p = max(cands, key=lambda dp: score(les, *dp))
-            place(les, d, p)
+            placed = False
+            for d, p in sorted(cands, key=lambda dp: -score(les, *dp)):
+                opts = lockstep_options(les, d, p, still)
+                if not opts:
+                    continue
+                partners = opts[0]
+                place_bundle(les, d, p, partners)
+                for a in [les, *partners]:
+                    if a in still:
+                        still.remove(a)
+                placed = True
+                break
+            if not placed:
+                missing[les["id"]] += les["duration"]
+                if les in still:
+                    still.remove(les)
         else:
-            missing[les["id"]] += 1
+            missing[les["id"]] += les["duration"]
+            if les in still:
+                still.remove(les)
 
-    # 贪心结束后同堂仍不一致则报告（见 unplaced reason）
+    # 同堂不一致：整组 scope 内已放活动撤回为 unplaced
     if not same_slot_ok():
-        pass
+        for i, (tids, scope) in enumerate(same_groups):
+            sets = [frozenset(same_busy[i][tid]) for tid in tids]
+            if len(set(sets)) <= 1:
+                continue
+            for les in fixed + todo:
+                if les.get("day") is None:
+                    continue
+                if les["teacher_id"] not in tids or not scope.matches_entity(les):
+                    continue
+                missing[les["id"]] += les["duration"]
+                vacate(les)
+
+    def _reason(plan: dict) -> str:
+        probe = {**plan, "duration": 1, "day": None, "period": None}
+        any_ok = any(
+            activity_cells_ok(probe, d, p)
+            for d in range(1, days + 1)
+            for p in range(1, periods + 1)
+        )
+        if not any_ok:
+            return "可用时间不足"
+        return "约束组合过紧或同堂无法对齐，搜索预算内未找到可行安排"
 
     plans_by_id = {p["id"]: p for p in plans}
     unplaced = []
     for pid, n in sorted(missing.items()):
+        if n <= 0:
+            continue
         plan = plans_by_id[pid]
-        probe = {**plan, "day": None, "period": None}
-        free = sum(
-            1 for d in range(1, days + 1) for p in range(1, periods + 1)
-            if can_place(probe, d, p)
-        )
-        if free < plan["weekly_count"]:
-            reason = f"教师/班级/课程可用时间不足：可用 {free} 格 < 每周 {plan['weekly_count']} 节"
-        else:
-            reason = "约束组合过紧，搜索预算内未找到可行安排，可放宽部分约束后重试"
-        unplaced.append({"plan_id": pid, "missing": n, "reason": reason})
+        unplaced.append({
+            "plan_id": pid, "missing": n,
+            "reason": _reason(plan),
+        })
 
-    placed = [e for e in fixed + todo if e["day"] is not None]
-    return {"placements": [_out(e) for e in placed], "unplaced": unplaced}
-
-
-def _out(les: dict) -> dict:
-    return {"plan_id": les["id"], "class_id": les["class_id"],
-            "course_id": les["course_id"], "teacher_id": les["teacher_id"],
-            "day": les["day"], "period": les["period"]}
+    return {
+        "placements": _out_cells(fixed + todo),
+        "unplaced": unplaced,
+    }

@@ -130,6 +130,30 @@ def verify_effects(
             if len(set(sets.values())) > 1:
                 detail = ", ".join(f"{t}={sorted(s)}" for t, s in sets.items())
                 rep.violations.append(f"SameSlot: scope 内占用不一致 {detail}")
+        elif isinstance(fx, ir.Block):
+            cells = [
+                (int(e["day"]), int(e["period"]))
+                for e in placements
+                if e.get("class_id") == fx.class_id
+                and e.get("course_id") == fx.course_id
+            ]
+            by_day: dict[int, set[int]] = defaultdict(set)
+            for d, p in cells:
+                by_day[d].add(p)
+            found = 0
+            for _d, ps in by_day.items():
+                used: set[int] = set()
+                for p in sorted(ps):
+                    if p in used:
+                        continue
+                    run = list(range(p, p + fx.size))
+                    if all(x in ps and x not in used for x in run):
+                        used.update(run)
+                        found += 1
+            if found < fx.min_blocks:
+                rep.violations.append(
+                    f"Block: 班{fx.class_id}课{fx.course_id} 连堂×{fx.size} "
+                    f"需要 {fx.min_blocks} 次，实际 {found}")
         else:
             # planned / 未知：不假装校验通过，也不在此 FAIL（由 registry meta 管）
             pass
@@ -193,6 +217,22 @@ def self_test() -> bool:
     ]
     if not verify_effects(other, [mutex], settings=settings).passed:
         print("SELF-TEST FAIL: Mutex 窗外同格应 PASS", file=sys.stderr)
+        ok = False
+
+    blk = ir.Block(1, 1, 2, 1)
+    split = [
+        {"teacher_id": 1, "class_id": 1, "course_id": 1, "id": 1, "day": 1, "period": 1},
+        {"teacher_id": 1, "class_id": 1, "course_id": 1, "id": 1, "day": 2, "period": 1},
+    ]
+    if verify_effects(split, [blk], settings=settings).passed:
+        print("SELF-TEST FAIL: Block 不相邻应 FAIL", file=sys.stderr)
+        ok = False
+    pair = [
+        {"teacher_id": 1, "class_id": 1, "course_id": 1, "id": 1, "day": 1, "period": 1},
+        {"teacher_id": 1, "class_id": 1, "course_id": 1, "id": 1, "day": 1, "period": 2},
+    ]
+    if not verify_effects(pair, [blk], settings=settings).passed:
+        print("SELF-TEST FAIL: Block 两连堂应 PASS", file=sys.stderr)
         ok = False
 
     # 禁止 import scheduler（AST，避免注释误伤）

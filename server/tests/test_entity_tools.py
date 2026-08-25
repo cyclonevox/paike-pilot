@@ -3,8 +3,6 @@ import json
 import sys
 from pathlib import Path
 
-import pytest
-
 ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "server"))
@@ -134,6 +132,7 @@ def test_known_tools_include_entities():
 def test_e2e_dialogue_create_plan_then_schedule(client, seeded, monkeypatch):
     """对话建班/课/计划 → commit → 排课 → verify。"""
     import sqlite3
+
     from harness import verify_timetable
 
     reply = {

@@ -71,10 +71,18 @@ ACTIVE: tuple[PrimitiveEntry, ...] = (
     PrimitiveEntry(
         id="same_slot",
         status="active",
-        summary="老师同堂（RelScope）",
+        summary="老师同堂（RelScope）；同等 duration 活动锁步",
         ir_class="SameSlot",
         pair="mutex_teachers",
-        case_ids=("same_slot_full_ok", "same_slot_course_scope_ok"),
+        case_ids=("same_slot_full_ok", "same_slot_course_scope_ok", "same_slot_unsat"),
+    ),
+    PrimitiveEntry(
+        id="block",
+        status="active",
+        summary="连堂：一次占连续 size 格；K×size 超出剩余周课时则硬不可行",
+        ir_class="Block",
+        pair="isolated",
+        case_ids=("block_size2_ok", "block_size2_violate"),
     ),
 )
 
@@ -96,17 +104,9 @@ PLANNED: tuple[PrimitiveEntry, ...] = (
         ),
     ),
     PrimitiveEntry(
-        id="block",
-        status="planned",
-        summary="连堂：放置原子长度 size",
-        ir_class="Block",
-        pair="isolated",
-        case_ids=("block_size2",),
-    ),
-    PrimitiveEntry(
         id="isolated",
         status="planned",
-        summary="打散/禁相邻；承接 INV-10",
+        summary="打散/禁相邻（INV-10 已废除，均匀仅为启发式）",
         ir_class="Isolated",
         pair="block",
         case_ids=("isolated_no_adjacent",),

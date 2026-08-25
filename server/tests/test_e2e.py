@@ -16,11 +16,12 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "server"))
 
 from app import llm  # noqa: E402
+
 from harness import fixtures, verify_timetable  # noqa: E402
 
 
 def _verify(client):
-    """不变量全量校验 INV-1..11（核心验收步骤）。"""
+    """不变量全量校验（核心验收步骤）。"""
     rep = verify_timetable.verify(sqlite3.connect(client.db_path))
     assert rep.passed, str(rep)
     return rep

@@ -35,41 +35,12 @@ jobs:
         run: |
           python -m pytest server/tests harness -q
           python harness/verify_timetable.py --self-test
-
-  frontend:
-    name: Frontend smoke (H5 build)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: app/package-lock.json
-
-      - name: Install & build H5
-        working-directory: app
-        run: |
-          npm ci --registry=https://registry.npmmirror.com
-          npm run build:h5
-
-      - name: API path contract check
-        run: |
-          python3 -m pip install -q -r server/requirements.txt
-          python3 harness/check_frontend.py
-
-      - name: Upload H5 dist
-        uses: actions/upload-artifact@v4
-        with:
-          name: h5-dist
-          path: app/dist/build/h5
-          if-no-files-found: error
+          python harness/verify_effects.py --self-test
 
   docker:
-    name: Docker build (api + h5)
+    name: Docker build (api)
     runs-on: ubuntu-latest
-    needs: [lint-test, frontend]
+    needs: [lint-test]
     steps:
       - uses: actions/checkout@v4
 
@@ -83,15 +54,5 @@ jobs:
           file: docker/server/Dockerfile
           push: false
           tags: paike-pilot-api:ci
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-
-      - name: Build H5 image
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: docker/h5/Dockerfile
-          push: false
-          tags: paike-pilot-h5:ci
           cache-from: type=gha
           cache-to: type=gha,mode=max

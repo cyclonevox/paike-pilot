@@ -6,11 +6,9 @@ from __future__ import annotations
 
 import json
 import sqlite3
-import uuid
-from datetime import datetime
 from typing import Any, Callable
 
-from .. import constraint_catalog, db, entity_catalog, scheduler
+from .. import constraint_catalog, db, entity_catalog, schedule_persist, scheduler
 
 Handler = Callable[..., dict]
 
@@ -282,7 +280,7 @@ def delete_constraint(conn: sqlite3.Connection, args: dict, *, commit: bool = Fa
 
 @tool("run_schedule")
 def run_schedule(conn: sqlite3.Connection, args: dict, *, commit: bool = False) -> dict:
-    """求解并落库。求解本身即执行；plan 阶段也允许直接跑（返回 result）。"""
+    """求解并落库。"""
     seed = int(args.get("seed", 42))
     max_bt = int(args.get("max_backtracks", 5000))
     plans = db.rows(conn, "SELECT * FROM plans")
@@ -302,30 +300,19 @@ def run_schedule(conn: sqlite3.Connection, args: dict, *, commit: bool = False) 
             seed=seed, max_backtracks=max_bt, names=names)
     except scheduler.FixedConflictError as e:
         return {"ok": False, "error": f"固定课冲突：{e}"}
+    except scheduler.BlockInfeasibleError as e:
+        return {"ok": False, "error": f"连堂不可行：{e}"}
 
-    run_id = datetime.now().strftime("%Y%m%d%H%M%S") + "-" + uuid.uuid4().hex[:6]
-    for e in result["placements"]:
-        conn.execute(
-            "INSERT INTO timetable(run_id, class_id, course_id, teacher_id, plan_id, day, period)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (run_id, e["class_id"], e["course_id"], e["teacher_id"],
-             e["plan_id"], e["day"], e["period"]))
-    for u in result["unplaced"]:
-        conn.execute(
-            "INSERT INTO unplaced(run_id, plan_id, missing, reason) VALUES (?, ?, ?, ?)",
-            (run_id, u["plan_id"], u["missing"], u["reason"]))
-    unplaced_count = sum(u["missing"] for u in result["unplaced"])
-    db.record_schedule_run(
-        conn, run_id,
-        placed=len(result["placements"]),
-        unplaced_count=unplaced_count,
-        seed=seed,
-    )
+    persisted = schedule_persist.persist_if_verified(
+        conn, result, seed=seed, settings=settings, constraints=constraints)
+    if not persisted["ok"]:
+        return {"ok": False, "error": persisted.get("error") or "校验失败"}
     return {"ok": True, "result": {
-        "run_id": run_id,
-        "placed": len(result["placements"]),
-        "unplaced_count": unplaced_count,
-        "unplaced": result["unplaced"],
+        "status": persisted["status"],
+        "run_id": persisted["run_id"],
+        "placed": persisted["placed"],
+        "unplaced_count": persisted["unplaced_count"],
+        "unplaced": result.get("unplaced") or [],
     }}
 
 

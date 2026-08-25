@@ -276,6 +276,44 @@ def _c_teacher_max(row: dict, settings: dict) -> list[ir.Effect]:
     return [ir.CapTeacherDay(int(row["teacher_id"]), int(row["value"]))]
 
 
+def _v_plan_block(conn: sqlite3.Connection, row: dict) -> None:
+    s = db.get_settings(conn)
+    periods = int(s["periods_per_day"])
+    _need_entity(conn, "classes", row.get("class_id"), "班级", row["type"])
+    _need_entity(conn, "courses", row.get("course_id"), "课程", row["type"])
+    if not db.row(
+        conn,
+        "SELECT id FROM plans WHERE class_id = ? AND course_id = ?",
+        (row["class_id"], row["course_id"]),
+    ):
+        raise ValueError("该班级没有此课程的授课计划，无法要求连堂")
+    size = row.get("value")
+    if size is None or int(size) < 2:
+        raise ValueError("连堂长度 value 至少为 2")
+    if int(size) > periods:
+        raise ValueError(f"连堂长度不能超过每天节数 {periods}")
+    k = int(_payload(row).get("min_blocks") or row.get("min_blocks") or 1)
+    if k < 1:
+        raise ValueError("min_blocks 至少为 1")
+    plan = db.row(
+        conn,
+        "SELECT weekly_count FROM plans WHERE class_id = ? AND course_id = ?",
+        (row["class_id"], row["course_id"]),
+    )
+    if plan and k * int(size) > int(plan["weekly_count"]):
+        raise ValueError(
+            f"连堂需要 {k}×{size} 节，超过该课周课时 {plan['weekly_count']}")
+
+
+def _c_plan_block(row: dict, settings: dict) -> list[ir.Effect]:
+    if not row.get("hard", 1):
+        return []
+    k = int(_payload(row).get("min_blocks") or row.get("min_blocks") or 1)
+    return [ir.Block(
+        int(row["class_id"]), int(row["course_id"]),
+        int(row["value"]), k)]
+
+
 TYPES: dict[str, ConstraintType] = {
     "teacher_unavailable": ConstraintType(
         type="teacher_unavailable", label="老师不可用时段",
@@ -351,6 +389,17 @@ TYPES: dict[str, ConstraintType] = {
         ),
         validate=_v_mutex, compile=_c_mutex,
         inv_ids=("INV-13",),
+    ),
+    "plan_block": ConstraintType(
+        type="plan_block", label="连堂（同日连续节）",
+        fields=("class_id", "course_id", "value", "payload.min_blocks"),
+        llm_fragment=(
+            '连堂：{"type":"plan_block","class":"班级名","course":"课程名",'
+            '"value":2,"min_blocks":1,"note":"原文"}'
+            '（value=每次连续节数，min_blocks=至少几次；占用计 value×次数）'
+        ),
+        validate=_v_plan_block, compile=_c_plan_block,
+        inv_ids=("INV-15",),
     ),
 }
 

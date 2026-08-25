@@ -203,7 +203,7 @@ def summary(conn: sqlite3.Connection = Depends(get_db)):
 
 @router.get("/meta/entities")
 def entity_schema():
-    """前端 DynamicEntityForm：与 LLM entity catalog 同源。"""
+    """主数据 entity catalog schema（与 LLM / 工具总线同源）。"""
     from .. import entity_catalog
     return entity_catalog.ui_schema()
 

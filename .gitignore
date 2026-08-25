@@ -4,10 +4,8 @@ server/data/
 server/.env
 __pycache__/
 *.pyc
-node_modules/
-app/dist/
-app/unpackage/
 artifacts/
 .pytest_cache/
 .ruff_cache/
 .cursor/
+logs/

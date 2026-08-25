@@ -1,12 +1,10 @@
 """排课：触发求解（追加版本节点）、历史回退与课表查询。"""
 import sqlite3
-import uuid
-from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
-from .. import db, scheduler
+from .. import db, schedule_persist, scheduler
 from ..deps import get_db
 
 router = APIRouter(prefix="/api/schedule", tags=["schedule"])
@@ -76,32 +74,20 @@ def run(payload: RunIn | None = None, conn: sqlite3.Connection = Depends(get_db)
                                  names=names)
     except scheduler.FixedConflictError as e:
         raise HTTPException(409, f"固定课冲突：{e}") from e
+    except scheduler.BlockInfeasibleError as e:
+        raise HTTPException(422, f"连堂不可行：{e}") from e
 
-    run_id = datetime.now().strftime("%Y%m%d%H%M%S") + "-" + uuid.uuid4().hex[:6]
-    # 追加新版本节点（保留历史，不整表删除）
-    for e in result["placements"]:
-        conn.execute(
-            "INSERT INTO timetable(run_id, class_id, course_id, teacher_id, plan_id, day, period)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (run_id, e["class_id"], e["course_id"], e["teacher_id"],
-             e["plan_id"], e["day"], e["period"]))
-    for u in result["unplaced"]:
-        conn.execute(
-            "INSERT INTO unplaced(run_id, plan_id, missing, reason) VALUES (?, ?, ?, ?)",
-            (run_id, u["plan_id"], u["missing"], u["reason"]))
+    persisted = schedule_persist.persist_if_verified(
+        conn, result, seed=payload.seed, settings=settings, constraints=constraints)
+    if not persisted["ok"]:
+        raise HTTPException(422, persisted.get("error") or "排课结果未通过校验，未切换当前课表")
 
-    unplaced_count = sum(u["missing"] for u in result["unplaced"])
-    db.record_schedule_run(
-        conn, run_id,
-        placed=len(result["placements"]),
-        unplaced_count=unplaced_count,
-        seed=payload.seed,
-    )
-
+    run_id = persisted["run_id"]
     return {
+        "status": persisted["status"],
         "run_id": run_id,
-        "placed": len(result["placements"]),
-        "unplaced_count": unplaced_count,
+        "placed": persisted["placed"],
+        "unplaced_count": persisted["unplaced_count"],
         "unplaced": _unplaced_view(conn, run_id),
     }
 

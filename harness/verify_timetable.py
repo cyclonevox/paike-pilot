@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""独立课表校验器：对当前库中的课表逐项校验 ACCEPTANCE.md §2 的不变量 INV-1..14。
+"""独立课表校验器：对当前库中的课表逐项校验 ACCEPTANCE.md §2 的不变量。
 
 铁律：本模块【禁止 import app.scheduler】。它按不变量定义独立重算，
 与排课算法互为冗余，算法写错了这里必须能抓住。
+INV-10（一天一节）已废除；连堂由 INV-15 / Block 约束。
 
 用法：
     python harness/verify_timetable.py            # 校验 server/data/paike.db
@@ -27,7 +28,7 @@ DEFAULT_DB = PROJECT_ROOT / "server" / "data" / "paike.db"
 CONSTRAINT_TYPES = {
     "teacher_unavailable", "class_unavailable", "plan_fixed",
     "teacher_max_per_day", "course_unavailable",
-    "teachers_same_slot", "teachers_mutex",
+    "teachers_same_slot", "teachers_mutex", "plan_block",
 }
 
 
@@ -155,6 +156,9 @@ def verify(conn: sqlite3.Connection) -> Report:
         tt, unplaced = [], []
     plans = {r["id"]: r for r in _rows(conn, "SELECT * FROM plans")}
     constraints = _rows(conn, "SELECT * FROM constraints WHERE locked = 1")
+    for c in constraints:
+        if c["type"] not in CONSTRAINT_TYPES:
+            rep.violations.append(f"未知约束类型: {c['type']}")
     class_rows = {r["id"]: r for r in _rows(conn, "SELECT id, name, grade FROM classes")}
     course_rows = {r["id"]: r for r in _rows(conn, "SELECT id, name, grade FROM courses")}
     names = {
@@ -253,16 +257,36 @@ def verify(conn: sqlite3.Connection) -> Report:
                 rep.violations.append(
                     f"INV-8 超日限额: {names['teacher'].get(tid, tid)} 周{d} 排 {n} 节 > {caps[tid]}")
 
-    # ---- INV-10：同班同课程同日唯一（除非周节数 > 天数）----
-    per_ccd = Counter((e["class_id"], e["course_id"], e["day"]) for e in tt)
-    for (cid, course_id, d), n in per_ccd.items():
-        if n > 1:
-            plan = next((p for p in plans.values()
-                         if p["class_id"] == cid and p["course_id"] == course_id), None)
-            if plan and plan["weekly_count"] <= days:
-                rep.violations.append(
-                    f"INV-10 同日重复: {names['class'].get(cid, cid)}·"
-                    f"{names['course'].get(course_id, course_id)} 周{d} 排 {n} 节")
+    # ---- INV-10 已废除（连堂需要同日多节；均匀仅为启发式）----
+
+    # ---- INV-15：plan_block 至少 K 次连续 size 格 ----
+    for c in constraints:
+        if c["type"] != "plan_block" or not c["hard"]:
+            continue
+        size = int(c["value"] or 0)
+        k = int(_payload_dict(c).get("min_blocks") or 1)
+        cells = [
+            (e["day"], e["period"]) for e in tt
+            if e["class_id"] == c["class_id"] and e["course_id"] == c["course_id"]
+        ]
+        by_day: dict[int, set[int]] = defaultdict(set)
+        for d, p in cells:
+            by_day[d].add(p)
+        found = 0
+        for _d, ps in by_day.items():
+            used: set[int] = set()
+            for p in sorted(ps):
+                if p in used:
+                    continue
+                run = list(range(p, p + size))
+                if all(x in ps and x not in used for x in run):
+                    used.update(run)
+                    found += 1
+        if found < k:
+            cname = names["class"].get(c["class_id"], c["class_id"])
+            kname = names["course"].get(c["course_id"], c["course_id"])
+            rep.violations.append(
+                f"INV-15 连堂不足: {cname}·{kname} 需要 {k} 次连续{size}节，实际 {found}")
 
     # ---- INV-11：班级与课程年级一致（双方 grade 均非空时）----
     def _grades_mismatch(class_id, course_id) -> str | None:
@@ -390,12 +414,44 @@ def self_test() -> bool:
         conn.execute("INSERT INTO plans(id, class_id, course_id, teacher_id, weekly_count)"
                      " VALUES (1, 1, 1, 1, 2)")
         conn.execute("INSERT INTO timetable(run_id, class_id, course_id, teacher_id, plan_id, day, period)"
-                     " VALUES ('t', 1, 1, 1, 1, 1, 1), ('t', 1, 1, 1, 1, 2, 1)")
+                     " VALUES ('t', 1, 1, 1, 1, 1, 1), ('t', 1, 1, 1, 1, 1, 2)")
         conn.commit()
         rep2 = verify(conn)
         conn.close()
         if not rep2.passed:
             print(f"SELF-TEST FAIL: 好库应 PASS，实际: {rep2}", file=sys.stderr)
+            ok = False
+
+        # 同日两节必须 PASS（INV-10 已废除）
+        if any("INV-10" in v for v in rep2.violations):
+            print("SELF-TEST FAIL: 同日两节不应再报 INV-10", file=sys.stderr)
+            ok = False
+
+        # INV-15：要求两连堂但只排了不相邻两节
+        inv15 = Path(td) / "inv15.db"
+        conn = sqlite3.connect(inv15)
+        conn.executescript(
+            (PROJECT_ROOT / "server" / "app" / "db.py")
+            .read_text(encoding="utf-8")
+            .split('SCHEMA = """')[1].split('"""')[0])
+        conn.executemany("INSERT INTO settings(key, value) VALUES (?, ?)",
+                         [("days_per_week", "5"), ("periods_per_day", "8")])
+        conn.execute("INSERT INTO teachers(id, name) VALUES (1, '甲')")
+        conn.execute("INSERT INTO classes(id, name, grade) VALUES (1, '一班', '一年级')")
+        conn.execute("INSERT INTO courses(id, name, grade) VALUES (1, '数学', '一年级')")
+        conn.execute("INSERT INTO plans(id, class_id, course_id, teacher_id, weekly_count)"
+                     " VALUES (1, 1, 1, 1, 2)")
+        conn.execute(
+            "INSERT INTO constraints(type, class_id, course_id, value, payload, hard, locked)"
+            " VALUES ('plan_block', 1, 1, 2, '{\"min_blocks\": 1}', 1, 1)")
+        conn.execute(
+            "INSERT INTO timetable(run_id, class_id, course_id, teacher_id, plan_id, day, period)"
+            " VALUES ('t', 1, 1, 1, 1, 1, 1), ('t', 1, 1, 1, 1, 2, 1)")
+        conn.commit()
+        rep3 = verify(conn)
+        conn.close()
+        if rep3.passed or not any("INV-15" in v for v in rep3.violations):
+            print(f"SELF-TEST FAIL: 不相邻两节应报 INV-15，实际: {rep3}", file=sys.stderr)
             ok = False
     print("SELF-TEST " + ("PASS" if ok else "FAIL"))
     return ok

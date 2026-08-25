@@ -84,9 +84,18 @@ class MutexTeachers:
     scope: TeacherRelScope = field(default_factory=TeacherRelScope)
 
 
+@dataclass(frozen=True)
+class Block:
+    """连堂：该班该课至少 min_blocks 次、每次连续 size 格。"""
+    class_id: int
+    course_id: int
+    size: int
+    min_blocks: int
+
+
 Effect = (
     ForbidTeacher | ForbidClass | ForbidCourse | FixLesson
-    | CapTeacherDay | SameSlot | MutexTeachers
+    | CapTeacherDay | SameSlot | MutexTeachers | Block
 )
 
 
