@@ -16,25 +16,8 @@ def create_app(db_path=None) -> FastAPI:
 
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=config.CORS_ORIGINS,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_origins=["*"], allow_methods=["*"], allow_headers=["*"],
     )
-
-    @app.middleware("http")
-    async def optional_api_token(request: Request, call_next):
-        token = config.API_TOKEN
-        if token and request.url.path.startswith("/api/"):
-            if request.url.path == "/api/health":
-                return await call_next(request)
-            auth = request.headers.get("authorization") or ""
-            expected = f"Bearer {token}"
-            if auth != expected and request.headers.get("x-api-token") != token:
-                return JSONResponse(
-                    status_code=401,
-                    content={"detail": "未授权：需要 Authorization: Bearer <API_TOKEN>"},
-                )
-        return await call_next(request)
 
     @app.exception_handler(RequestValidationError)
     async def validation_handler(request: Request, exc: RequestValidationError):

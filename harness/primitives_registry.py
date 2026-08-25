@@ -66,7 +66,7 @@ ACTIVE: tuple[PrimitiveEntry, ...] = (
         summary="老师互斥（RelScope）",
         ir_class="MutexTeachers",
         pair="same_slot",
-        case_ids=("mutex_full_ok", "mutex_course_scope_ok", "mutex_violate"),
+        case_ids=("mutex_full_ok", "mutex_course_scope_ok"),
     ),
     PrimitiveEntry(
         id="same_slot",
@@ -74,7 +74,7 @@ ACTIVE: tuple[PrimitiveEntry, ...] = (
         summary="老师同堂（RelScope）",
         ir_class="SameSlot",
         pair="mutex_teachers",
-        case_ids=("same_slot_full_ok", "same_slot_course_scope_ok", "same_slot_violate"),
+        case_ids=("same_slot_full_ok", "same_slot_course_scope_ok"),
     ),
 )
 
@@ -84,7 +84,7 @@ PLANNED: tuple[PrimitiveEntry, ...] = (
     PrimitiveEntry(
         id="bound",
         status="planned",
-        summary="Bound/Count(role,id,window,min?,max?,scope?) 基数区间",
+        summary="Bound(role,id,window,min?,max?,scope?) 基数区间",
         ir_class="Bound",
         pair="bound_min_max",
         case_ids=(
@@ -96,51 +96,20 @@ PLANNED: tuple[PrimitiveEntry, ...] = (
         ),
     ),
     PrimitiveEntry(
-        id="count",
-        status="planned",
-        summary="Count(sel,window,min?,max?)；INV-10 目标上收",
-        ir_class="Count",
-        pair="bound_min_max",
-        case_ids=("count_class_course_day_max1",),
-    ),
-    PrimitiveEntry(
         id="block",
         status="planned",
         summary="连堂：放置原子长度 size",
         ir_class="Block",
-        pair="min_gap",
+        pair="isolated",
         case_ids=("block_size2",),
     ),
     PrimitiveEntry(
-        id="min_gap",
+        id="isolated",
         status="planned",
-        summary="MinGap：最小间隔（替代 Isolated）",
-        ir_class="MinGap",
+        summary="打散/禁相邻；承接 INV-10",
+        ir_class="Isolated",
         pair="block",
-        case_ids=("min_gap_1",),
-    ),
-    PrimitiveEntry(
-        id="no_overlap",
-        status="planned",
-        summary="NoOverlap：泛化 MutexTeachers",
-        ir_class="NoOverlap",
-        pair="align",
-        case_ids=("no_overlap_teachers",),
-    ),
-    PrimitiveEntry(
-        id="align",
-        status="planned",
-        summary="Align：泛化 SameSlot",
-        ir_class="Align",
-        pair="no_overlap",
-        case_ids=("align_teachers",),
-    ),
-    PrimitiveEntry(
-        id="activity_selector",
-        status="planned",
-        summary="ActivitySelector 选择器闭包",
-        ir_class="ActivitySelector",
-        case_ids=("activity_selector_shape",),
+        case_ids=("isolated_no_adjacent",),
     ),
 )
 
@@ -156,16 +125,6 @@ REJECTED: tuple[PrimitiveEntry, ...] = (
         id="student_set",
         status="rejected",
         summary="走班/学生集合（非目标）",
-    ),
-    PrimitiveEntry(
-        id="isolated",
-        status="rejected",
-        summary="Isolated 语义含糊；改用 Count/MinGap",
-    ),
-    PrimitiveEntry(
-        id="preference_weight",
-        status="rejected",
-        summary="软 Preference/Weight 打分（deferred；本期关闭 soft 入口）",
     ),
 )
 

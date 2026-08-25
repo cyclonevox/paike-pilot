@@ -68,9 +68,3 @@ else:
 
 if not DEEPSEEK_API_KEY:
     LLM_PROVIDER = "none"
-
-# 可选 API 鉴权：未配置则保持开放（局域网试点请自行设置）
-API_TOKEN = os.getenv("API_TOKEN", "").strip()
-# CORS：逗号分隔；空则 "*"
-_cors = os.getenv("CORS_ORIGINS", "").strip()
-CORS_ORIGINS = [o.strip() for o in _cors.split(",") if o.strip()] or ["*"]

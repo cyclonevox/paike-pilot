@@ -10,6 +10,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 from typing import Any, Callable
 
+
 SemanticsFn = Callable[[list[dict], list[dict], dict], None]
 
 

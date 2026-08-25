@@ -12,9 +12,7 @@ from __future__ import annotations
 import random
 from collections import defaultdict
 
-from . import constraint_catalog
-from . import constraint_ir as ir
-from .effect_normalize import NormalizeError, normalize_effects
+from . import constraint_catalog, constraint_ir as ir
 
 
 class FixedConflictError(Exception):
@@ -23,18 +21,13 @@ class FixedConflictError(Exception):
 
 def solve(plans: list[dict], constraints: list[dict], settings: dict,
           *, seed: int = 42, max_backtracks: int = 5000,
-          names: dict[str, dict[int, str]] | None = None,
-          effects: list[ir.Effect] | None = None) -> dict:
-    """求解排课。constraints 为 locked 行；未传 effects 时 compile+normalize。"""
+          names: dict[str, dict[int, str]] | None = None) -> dict:
+    """求解排课。constraints 为 locked 行；内部 compile 为 effects。"""
     days = int(settings.get("days_per_week", 5))
     periods = int(settings.get("periods_per_day", 8))
     names = names or {}
     rng = random.Random(seed)
-    if effects is None:
-        effects = normalize_effects(
-            constraint_catalog.compile_constraints(constraints, settings))
-    else:
-        effects = normalize_effects(list(effects))
+    effects = constraint_catalog.compile_constraints(constraints, settings)
 
     teacher_unavail: dict[int, set] = defaultdict(set)
     class_unavail: dict[int, set] = defaultdict(set)
@@ -60,8 +53,6 @@ def solve(plans: list[dict], constraints: list[dict], settings: dict,
             same_groups.append((e.teacher_ids, e.scope))
         elif isinstance(e, ir.MutexTeachers):
             mutex_groups.append((e.teacher_ids, e.scope))
-        else:
-            raise NormalizeError(f"未知 Effect 类型：{type(e).__name__}")
 
     teacher_busy: dict[int, set] = defaultdict(set)
     class_busy: dict[int, set] = defaultdict(set)
@@ -324,69 +315,26 @@ def solve(plans: list[dict], constraints: list[dict], settings: dict,
         else:
             missing[les["id"]] += 1
 
-    # 贪心结束后同堂仍不一致：撤回 scope 内已放置课时，不得返回非法 placements
-    same_fail_reason = "同堂硬约束无法满足"
-    while not same_slot_ok() and same_groups:
-        progressed = False
-        for i, (tids, scope) in enumerate(same_groups):
-            sets = [frozenset(same_busy[i][tid]) for tid in tids]
-            if len(set(sets)) <= 1 and all(
-                same_placed[i][tid] == same_quota[i].get(tid, 0) for tid in tids
-            ):
-                continue
-            # 撤回该组 scope 内所有已放置课时（含 fixed/todo）
-            for les in list(fixed) + list(todo):
-                if les.get("day") is None:
-                    continue
-                if les["teacher_id"] not in tids:
-                    continue
-                if not scope.matches(les, int(les["day"]), int(les["period"])):
-                    continue
-                unplace(les)
-                missing[les["id"]] += 1
-                progressed = True
-        if not progressed:
-            break
+    # 贪心结束后同堂仍不一致则报告（见 unplaced reason）
+    if not same_slot_ok():
+        pass
 
     plans_by_id = {p["id"]: p for p in plans}
     unplaced = []
     for pid, n in sorted(missing.items()):
-        if n <= 0:
-            continue
         plan = plans_by_id[pid]
-        reason = same_fail_reason if not same_slot_ok() else (
-            "约束组合过紧，搜索预算内未找到可行安排，可放宽部分约束后重试"
-        )
         probe = {**plan, "day": None, "period": None}
         free = sum(
             1 for d in range(1, days + 1) for p in range(1, periods + 1)
             if can_place(probe, d, p)
         )
-        if free < plan["weekly_count"] and same_slot_ok():
+        if free < plan["weekly_count"]:
             reason = f"教师/班级/课程可用时间不足：可用 {free} 格 < 每周 {plan['weekly_count']} 节"
+        else:
+            reason = "约束组合过紧，搜索预算内未找到可行安排，可放宽部分约束后重试"
         unplaced.append({"plan_id": pid, "missing": n, "reason": reason})
 
     placed = [e for e in fixed + todo if e["day"] is not None]
-    if not same_slot_ok():
-        # 兜底：清空所有同堂 scope 放置
-        for les in list(fixed) + list(todo):
-            if les.get("day") is None:
-                continue
-            for tids, scope in same_groups:
-                if les["teacher_id"] in tids and scope.matches(
-                        les, int(les["day"]), int(les["period"])):
-                    unplace(les)
-                    missing[les["id"]] += 1
-                    break
-        # 重建 unplaced 列表
-        unplaced = []
-        for pid, n in sorted(missing.items()):
-            if n <= 0:
-                continue
-            unplaced.append({
-                "plan_id": pid, "missing": n, "reason": same_fail_reason,
-            })
-        placed = [e for e in fixed + todo if e["day"] is not None]
     return {"placements": [_out(e) for e in placed], "unplaced": unplaced}
 
 

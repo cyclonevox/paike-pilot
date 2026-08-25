@@ -97,33 +97,28 @@ LLM 解析结果是**草案（draft）**，前端展示"我理解为……"，�
 | teachers_mutex | 互斥：scope 内任意两人不得同格 | payload.teacher_ids（≥2）+ 可选 scope |
 
 公共字段：`day` NULL 表示"每天"；`payload` JSON（同堂/互斥等）；
-`hard` **仅允许 1**（硬约束）；软约束（hard=0）入口已关闭，旧行 compile 为空；
+`hard` 1=硬约束（不可违反）/0=软约束（只参与打分）；
 `locked` 0=草案/1=生效；`source` manual/chat。
-`day` 上限与 `settings.days_per_week` 一致（禁止越界死 effect）。
 
 **同堂/互斥 scope**（均可选，全空=整周该老师全部课，保留旧语义）：
 - `payload.plan_ids` / `course_ids` / `class_ids`：只把匹配的授课计划课时计入关系；
 - 约束行上的 `day` + `period_start`/`period_end`：只在该时段窗内计入关系。
 想「所有课互斥/同堂」→ 不填 scope 即可。
 
-约束经 catalog **compile** → **`normalize_effects`**（多 Cap 取 min、Forbid 并集、未知 Effect fail-closed）
-→ IR effects；`ScheduleService` 调用 `scheduler.solve(..., effects=)`，禁止再按 type 打补丁。
+约束经 catalog **compile** 为 IR effects（forbid/fix/cap/same_slot/mutex，后两者带 scope）；
+`scheduler.solve` **只吃 effects**，禁止再按 type 打补丁。
 
 **原语闭包**：设计权威见 [`docs/PRIMITIVES.md`](PRIMITIVES.md)；机器登记
 `harness/primitives_registry.py`；独立校验 `harness/verify_effects.py`（禁 import scheduler）。
-新 Effect 须先改 PRIMITIVES + registry + 金标，再实现算法。Bound / Block / MinGap / ActivitySelector 等为 planned。
+新 Effect 须先改 PRIMITIVES + registry + 金标，再实现算法。Bound / Block / Isolated 等为 planned，未进现网 IR。
 
 ### 3.3 timetable / unplaced / schedule_runs（课表版本）
 `timetable: id, run_id, class_id, course_id, teacher_id, plan_id, day, period`。
 `unplaced: id, run_id, plan_id, missing, reason`（排不下的课时数与原因）。
-`schedule_runs: run_id, created_at, placed, unplaced_count, seed, note, is_current, snapshot`。
+`schedule_runs: run_id, created_at, placed, unplaced_count, seed, note, is_current`。
 
-`snapshot` JSON：排课输入审计（plans / locked constraints / settings / ir_version / seed）。
-用于展示与审计；级联删除实体会破坏历史行语义完整性，**不保证**旧 run bit-identical 重放。
-
-每次 `POST /api/schedule/run` 经 `ScheduleService`：仅当 effect+INV 双绿时追加新 `run_id`
-并标为 `is_current=1`；失败返回 `hard_infeasible` 且**保留旧 current**。
-查询 / 导出 / `verify_timetable` 只看 current。
+每次 `POST /api/schedule/run` 生成新 `run_id`，**追加**写入 timetable/unplaced（不再整表删除），
+并把该 run 标为 `is_current=1`。查询 / 导出 / `verify_timetable` 只看 current。
 `POST /api/schedule/revert {run_id}` 切换 current（只回退课表结果，不回退约束/计划）。
 历史最多保留最近 20 个 run，更早的元数据与行一并删除。
 INV-4（无静默丢失）的可审计依据仍是 current 版的 unplaced。
@@ -163,17 +158,14 @@ POST /api/schedule/run → 新 run_id 追加课表版本并标为 current → �
 
 多轮追问（如「改成周四」）靠请求里的 `history`；清空对话只清前端消息列表，**不删**已锁定约束。
 
-### 4.2 排课引擎流程（ScheduleService + scheduler.solve）
+### 4.2 排课引擎流程（scheduler.solve）
 1. **装载**：settings、plans、locked=1 的 constraints。
 2. **Compile**：`constraint_catalog.compile_constraints` → IR effects。
-3. **Normalize**：`normalize_effects`（Cap 取 min、Forbid 并集、未知 fail-closed）。
-4. **预放置**：处理 FixLesson，直接占格；冲突 → `fixed_conflict`。
-5. **展开**：每条 plan 展开为 weekly_count 个 lesson 单元。
-6. **搜索**：回溯法（MRV + 预算）；遵守 forbid/cap/mutex/same_slot。
-7. **双校验门禁**：`verify_effects` + `verify_timetable`；失败 → `hard_infeasible`，不标 current。
-8. **落库**：仅 feasible/partial 追加 `run_id`（含 snapshot）并更新 current。
-
-`run_schedule` 工具：`commit=False`（`/tools/plan`）= dry_run 预览；`commit=True` 才 persist。
+3. **预放置**：处理 FixLesson，直接占格；冲突 → 立即失败并说明。
+4. **展开**：每条 plan 展开为 weekly_count 个 lesson 单元。
+5. **搜索**：回溯法（MRV + 软约束打分 + 预算）；遵守 forbid/cap/mutex/same_slot。
+6. **输出**：`placements` + `unplaced`（预算耗尽仍排不下的 lessons）。
+7. **落库**：调用方（router 或 `run_schedule` 工具）追加新 `run_id` 并更新 current。
 
 ### 4.4 工具总线（表示层同源）
 统一形状：`{name, args} → {ok, draft|result, error}`。写操作默认 **draft**，
@@ -182,17 +174,12 @@ POST /api/schedule/run → 新 run_id 追加课表版本并标为 current → �
 `upsert_constraint` / `upsert_teacher|class|course|plan` / `delete_*` /
 `run_schedule` / `revert_schedule`。
 
-同批 commit 按实体→计划→约束→排课排序；`upsert_plan` 支持 `class`/`course`/`teacher` 名字解析。
-
 主数据字段登记在 `entity_catalog`；列表列与课表轴登记在 `view_catalog`
 （`GET /api/meta/views`）。UI DynamicEntityForm / 课表网格与 LLM Skill 同源。
 对话为主壳（默认首页），确认卡走 `tools/commit`；数据页写路径同一套 `writeViaTool`。
 运行时 LLM System = `llm_skills`（catalog 生成积木说明 + **组合示例**引导类推，
 禁止堆话术 if-then；禁止直接写 timetable）。课表轴当前仅为 `(day, period)`。
 用户消息附带名单、排课设置（含周总格数）与现有授课计划摘要，供模型自行换算组合。
-
-可选 `API_TOKEN`（env）：配置后要求 `Authorization: Bearer …`；未配置保持开放并文档警告。
-`CORS_ORIGINS` 可收紧为逗号列表。
 
 ### 4.3 导出流程
 GET /api/export/timetable.xlsx → openpyxl 生成：
@@ -316,4 +303,4 @@ paike-pilot/
 ## 9. 演进路线（预留但不实现）
 - 调课协商：在 schedule_runs 之上增加 change_request / 局部改格审批。
 - 教室维度：constraints 增加 room 类型，搜索空间加一维。
-- 软约束权重化（Preference/Weight）：**deferred**；本期关闭 hard=0 入口。
+- 软约束权重化：constraints.hard=0 + weight，打分函数插件化。

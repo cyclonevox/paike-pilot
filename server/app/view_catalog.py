@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from typing import Any
 
+
 # 课表格子坐标轴。未来若扩展 week_parity 等，在此追加 key，仍由 solver 解释。
 TIMETABLE_AXES: list[dict[str, Any]] = [
     {"key": "day", "label": "星期", "from_settings": "days_per_week"},

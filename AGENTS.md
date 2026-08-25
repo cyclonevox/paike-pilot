@@ -24,9 +24,6 @@ LLM（DeepSeek）只把自然语言翻译成结构化约束 / 工具草案，**�
    不得只改 scheduler。
 5. **LLM 不排课**：不得让大模型直接生成/修改 timetable 行；LLM 只产出约束/工具草案，
    且草案必须 locked=1（人确认 / tools/commit）后才参与排课。
-5b. **落库双校验门禁**：`run_schedule` / `POST /schedule/run` 落库前必须
-   `verify_effects` + `verify_timetable` 双绿；失败不得将新 run 标为 `is_current`。
-   `partial`（有 unplaced 但硬约束满足）允许 current；`hard_infeasible` 禁止。
 6. **测试不依赖真实 API Key**：LLM 测试 mock transport；live 测试打 `@pytest.mark.live`。
 7. **工具链不外溢**：node/python 依赖只装在项目 `.tools/` 与 `server/.venv/` 内，
    不安装到系统目录。运行 node/npm 前 `export PATH="$PWD/.tools/node/bin:$PATH"`。

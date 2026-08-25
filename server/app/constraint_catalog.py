@@ -51,10 +51,9 @@ def _check_day(row: dict, settings: dict, ctype: str, *, require: bool = False) 
         if require:
             raise ValueError(f"{ctype} 必须指定 day")
         return
-    # 与排课格一致：禁止「周六禁课但周只有 5 天」的死 effect
-    limit = days
+    limit = days if ctype == "plan_fixed" else 7
     if not (1 <= int(d) <= limit):
-        raise ValueError(f"day 须在 1..{limit} 内（与 days_per_week 一致）")
+        raise ValueError(f"day 须在 1..{limit} 内")
 
 
 def _payload(row: dict) -> dict:
@@ -372,13 +371,6 @@ def validate_row(conn: sqlite3.Connection, row: dict) -> None:
     t = TYPES.get(row.get("type") or "")
     if not t:
         raise ValueError(f"未知约束类型：{row.get('type')}")
-    hard = row.get("hard", 1)
-    try:
-        hard_i = int(hard) if hard is not None else 1
-    except (TypeError, ValueError):
-        hard_i = 1
-    if hard_i == 0:
-        raise ValueError("本期不支持软约束（hard=0）；请使用硬约束 hard=1")
     t.validate(conn, row)
 
 

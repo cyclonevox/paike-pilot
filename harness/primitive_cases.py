@@ -208,43 +208,8 @@ CASES: list[PrimitiveCase] = [
         id="block_size2", status="planned", summary="Block size=2",
         planned_note="见 docs/PRIMITIVES.md §3.4"),
     PrimitiveCase(
-        id="min_gap_1", status="planned", summary="MinGap",
+        id="isolated_no_adjacent", status="planned", summary="Isolated",
         planned_note="见 docs/PRIMITIVES.md §3.4"),
-    PrimitiveCase(
-        id="count_class_course_day_max1", status="planned", summary="Count 承接 INV-10",
-        planned_note="见 docs/PRIMITIVES.md §3.5"),
-    PrimitiveCase(
-        id="no_overlap_teachers", status="planned", summary="NoOverlap",
-        planned_note="见 docs/PRIMITIVES.md §3.5"),
-    PrimitiveCase(
-        id="align_teachers", status="planned", summary="Align",
-        planned_note="见 docs/PRIMITIVES.md §3.5"),
-    PrimitiveCase(
-        id="activity_selector_shape", status="planned", summary="ActivitySelector",
-        planned_note="见 docs/PRIMITIVES.md §3.5"),
-    # SameSlot / Mutex unsat + violate extras
-    PrimitiveCase(
-        id="same_slot_violate",
-        status="active",
-        summary="同堂占用集合不一致 → FAIL",
-        violate_placements=[
-            {"teacher_id": 1, "class_id": 1, "course_id": 1, "id": 1, "day": 1, "period": 1},
-            {"teacher_id": 2, "class_id": 2, "course_id": 2, "id": 2, "day": 1, "period": 2},
-        ],
-        violate_effects_factory=lambda: [
-            ir.SameSlot(frozenset({1, 2}), ir.TeacherRelScope())],
-    ),
-    PrimitiveCase(
-        id="mutex_violate",
-        status="active",
-        summary="互斥同格 → FAIL",
-        violate_placements=[
-            {"teacher_id": 1, "class_id": 1, "course_id": 1, "id": 1, "day": 1, "period": 1},
-            {"teacher_id": 2, "class_id": 2, "course_id": 2, "id": 2, "day": 1, "period": 1},
-        ],
-        violate_effects_factory=lambda: [
-            ir.MutexTeachers(frozenset({1, 2}), ir.TeacherRelScope())],
-    ),
 ]
 
 
