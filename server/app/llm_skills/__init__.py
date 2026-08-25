@@ -98,6 +98,12 @@ def build_scheduling_skill() -> str:
     → 各班该课 `upsert_plan`（算术，不是约束）
 21. 「张老师空堂别太多 / 体育后面别排数学 / 上午主科一共至多3节」
     → `understood=false`（现有积木拼不出来）
+22. 「机房只有一间，何伟和钱信上信息技术不能同时」
+    → `teachers_mutex` + courses 收到信息技术（不要互斥劳动课）
+23. 「操场同时最多三个班上体育，五位体育老师」
+    → `understood=false`（K≥2；禁止把五人两两互斥收成同时只准一班）
+24. 「两个老师给三个班一起上体育」
+    → `understood=false`（合班课；SameSlot 不能让一个老师同一格出现在两个班）
 
 ## 可用工具（后端 Tool 总线）
 - 读：list_entities / list_constraints / get_schedule / list_runs

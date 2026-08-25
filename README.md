@@ -35,8 +35,8 @@ make docker-up                          # API :8000
 ## 质量保证
 
 ```bash
-make lint && make test      # 本地 lint + 测试（对齐 CI）
-make acceptance             # 完整验收
+make lint && make test      # 对齐 CI（不含真模型）
+make acceptance             # 完整验收；本机含 Luna live e2e
 ```
 
 CI（GitHub Actions）：push/PR 跑 lint、pytest、Docker API 镜像构建。

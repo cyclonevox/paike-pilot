@@ -10,8 +10,9 @@
 1. **校验器独立原则**：`harness/verify_timetable.py` 校验课表正确性，但
    **禁止 import `app.scheduler`**。它按本文件 §2 的不变量独立重算，与排课算法互为冗余。
 2. **不变量优先原则**：§2 的不变量 INV-* 是产品的对错定义。功能可以砍，不变量不许破。
-3. **无外部依赖原则**：强制验收不依赖真实 DeepSeek Key、不依赖外网（依赖装好以后）。
-   LLM 一律 mock。本期无前端冒烟。
+3. **CI 无外网大模型**：GitHub Actions / `make test` 不依赖真实 API Key，LLM 一律 mock。
+   **本地验收必须 live e2e**：非 CI 的 `harness/run_acceptance.sh` 用 OpenCode Go
+   `gpt-5.6-luna` 跑「学校数据 + 教务口语 → 原语 → 求解器」。本期无前端冒烟。
 
 ---
 
@@ -124,19 +125,42 @@
 `tools/commit` → 再 `upsert_plan` → `schedule/run` → verify PASS。
 
 ### L4b 现实学校 e2e（`harness/realistic_school.py` + `test_realistic_e2e.py`）
-模拟一所初中开学排课（七/八/九各 2 班共 6 班、22 位老师，含一师多科）。
-种子体育周课时偏低；「一周的一成」用 `weekly_from_percent` 改 `weekly_count`，
-不是新约束类型。乐意同一时间上课用已有 `teachers_same_slot`。
 
-1. **金标可解**：不经 LLM，体育配额已按一成写成数字，把教务规则编译成 locked 约束
-   → `schedule/run` 全排 → `verify_timetable` PASS → 语义断言（班会钉格、语数英每天、
-   语文不连排、体育禁第1–2节且排满一成、陈静/刘洋同堂、教研/比赛空档、
-   操场/机房互斥、物理两连堂、一师多科等）。
-2. **mock 多轮口语**：五轮教务通知（先改体育计划，再约束）→ `/chat/parse`
-   （金标 JSON）→ `tools/commit` 改计划 / bulk 锁定 → 同一套排课 + INV + 语义；
-   含糊话术须追问。
-3. **live（可选）**：真模型（OpenCode Go `gpt-5.6-luna`，思考强度 `xhigh`）
-   走同一管道；类型须覆盖期望原语，允许多拆。强制验收不跑 live。
+这是产品形态的主路径：**先灌学校主数据，再把教务口语交给 LLM 拆成原语，最后求解器排课。**
+
+**数据（`realistic_school`）**：江淮实验中学初中部，5 天 × 8 节；
+七年级 7 班、八年级 7 班、九年级 6 班共 20 班；约 50 位老师
+（含李娜语英、黄蓉道法+七年级历史、何伟信息+劳动）；
+课程按年级分条（七年级有地理生物，八年级加物理，九年级物理+化学，无地理生物）；
+授课计划含周课时（体育种子 2 节，由口语改成一周的一成）。
+
+**用户要求（`realistic_scenarios.TURNS` + `ASK_TURNS`）**：
+
+可解五轮（锁定后金标须全排）：
+1. 体育至少占一周总课时的一成 → 改 `weekly_count`（不是新约束）
+2. 各班班会钉在周一第 1 节（升旗同节，不开新课）
+3. 语文每天都有且不连排；数学、英语每天恰好一节
+4. 副科每门每天至多一节（物理化学除外，留给连堂）
+5. 教研/比赛/家长会空档、体育禁第 1–2 节、音乐/信息周五下午不排、
+   **只锁七年级**陈静/刘洋同堂（须带 class/course scope）、
+   机房 K=1（何伟/钱信信息技术互斥；何伟信息技术 vs 刘洋美术，劳动不在 scope）、
+   兼课日上限、物理/化学两连堂且每天至多 2 节。
+   **禁止**用体育老师互斥冒充操场容量。
+
+拼不出来三轮（须追问，constraints 留空，不落库）：
+- 操场同时最多 3 班、五位体育老师（K≥2）
+- 赵敏/高峰两个人给七年级 1/2/3 班一起上体育（合班）
+- 每个班上午语数英加起来至多三节
+
+**测试（课表语义断言，不看 scheduler）**：
+1. **金标可解**（无 LLM）：配额已写成数字，约束直接锁定 → 求解。证明实例可解。
+2. **mock 管道**：金标 JSON 假装模型输出 → commit/bulk → 求解。证明管道。
+3. **mock 追问**：`ASK_TURNS` + 含糊话术 → understood=false、constraints 空。
+4. **live e2e（本地验收强制，CI 跳过）**：Luna 真理解可解口语 → 原语/改计划 → 求解；
+   另跑 `ASK_TURNS`（不得用体育老师互斥冒充操场、不得用 SameSlot 充合班）。
+   期望原语类型 ⊆ 草案（允许多拆）。无 OpenCode Go 凭据则失败。
+
+含糊话术「课表弄得合理一点」仍须追问。古怪场景 live（`test_weird_decompose`）仍可选，不进本地强制验收。
 
 ---
 
@@ -144,8 +168,9 @@
 
 一次改动要合并/交付，必须同时满足：
 
-- [ ] `server/.venv/bin/python -m pytest server/tests harness -q` 全绿（L1-L4）。
+- [ ] `server/.venv/bin/python -m pytest server/tests harness -q` 全绿（L1-L4 mock）。
 - [ ] `harness/verify_timetable.py --self-test` 与 `harness/verify_effects.py --self-test` PASS。
+- [ ] **本地**（非 CI）：`pytest -m live -o addopts= server/tests/test_realistic_e2e.py` 全绿（Luna e2e）。
 - [ ] 新增约束类型 / 新硬规则 → **先**在本文档 §2 登记 INV 编号并实现校验，再写功能。
 - [ ] API 增删改 → 同步更新 ARCHITECTURE.md §6。
 - [ ] 不引入新的运行时外部服务依赖。
@@ -154,19 +179,19 @@
 
 ```bash
 harness/run_acceptance.sh
-server/.venv/bin/python -m pytest -m live server/tests   # 可选：真实 DeepSeek 联测（需 .env Key）
+# 本机额外：pytest -m live server/tests/test_realistic_e2e.py
+# 古怪场景 live（可选）：pytest -m live server/tests/test_weird_decompose.py
 ```
 
-## 6. live 联测（可选，默认跳过）
-`pytest -m live`：
+## 6. live 联测
 
-1. **古怪场景套件**（`server/tests/test_weird_decompose.py`）：对 `harness/weird_scenarios.py`
-   中可解话术真实调模型 → 期望原语类型 ⊆ 草案 → bulk → 排课 → verify + 语义断言；
-   含糊话术须 `understood=false` 或 `questions` 非空。
-2. **现实学校套件**（`server/tests/test_realistic_e2e.py`）：强制 OpenCode Go
-   `gpt-5.6-luna`（Responses API + `reasoning.effort=xhigh`）理解开学排课通知
-   → bulk → 排课 → INV + 语义。无 Go 凭据则 skip。
-3. **旧烟测**：`test_live_deepseek_parse` 仍解析一句简单不可用（容忍模型波动）。
+`pytest -m live`（`pytest.ini` 默认 `not live`，需显式打开）：
+
+1. **现实学校 e2e**（本地 `make acceptance` **强制**）：灌入年级/班级/老师/科目/授课计划，
+   再把开学通知交给 OpenCode Go `gpt-5.6-luna`（Responses API + `xhigh`）拆原语，
+   锁定后求解。无 Go 凭据：CI skip，**本机 fail**。
+2. **古怪场景套件**（可选，不进本地强制验收）：单条怪话术 → 原语组合 → 求解。
+3. **旧烟测**：`test_live_deepseek_parse` 仍解析一句简单不可用。
 
 凭据：`DEEPSEEK_API_KEY`，或本机 OpenCode Zen/Go 自动发现。仅有 Go 登录时默认
 端点 `https://opencode.ai/zen/go/v1`、模型 `gpt-5.6-luna`。

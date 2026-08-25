@@ -124,6 +124,8 @@ def test_skill_matches_catalog():
     assert "乐意" in text
     assert "升旗" in text
     assert "拼不出来" in text
+    assert "操场" in text and "合班课" in text
+    assert "同时最多" in text
     assert constraint_catalog.weekly_from_percent(10, SETTINGS) == 4
     doc = (ROOT / "docs" / "LLM.md").read_text(encoding="utf-8")
     assert llm_skills.build_llm_doc() == doc

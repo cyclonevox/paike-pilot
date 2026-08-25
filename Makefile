@@ -22,11 +22,11 @@ lint: ## 本地 lint（ruff）
 	$(RUFF) check server harness
 	@echo "lint OK"
 
-test: ## 后端+harness 测试（不含 live LLM）
+test: ## 后端+harness 测试（不含 live LLM，对齐 CI）
 	$(PY) -m pytest server/tests harness -q
 	$(PY) harness/verify_timetable.py --self-test
 
-acceptance: ## 完整验收（API + 求解器，无前端）
+acceptance: ## 完整验收；本地含 Luna live e2e，CI 不含
 	harness/run_acceptance.sh
 
 docker-build: ## 构建 API 镜像

@@ -90,6 +90,31 @@ def solve(plans: list[dict], constraints: list[dict], settings: dict,
         same_quota.append(q)
     same_placed: list[dict[int, int]] = [defaultdict(int) for _ in same_groups]
 
+    bound_index: dict[tuple, list[int]] = defaultdict(list)
+    for i, b in enumerate(bounds):
+        bound_index[(b.role, b.entity_id)].append(i)
+    isolated_at: dict[tuple[int, int], ir.Isolated] = {
+        (iso.class_id, iso.course_id): iso for iso in isolateds
+    }
+    mutex_at: dict[int, list[int]] = defaultdict(list)
+    for i, (tids, _scope) in enumerate(mutex_groups):
+        for tid in tids:
+            mutex_at[tid].append(i)
+
+    def bounds_for(les: dict) -> list[tuple[int, ir.Bound]]:
+        out: list[tuple[int, ir.Bound]] = []
+        seen: set[int] = set()
+        for key in (
+            ("teacher", les["teacher_id"]),
+            ("class", les["class_id"]),
+            ("course", les["course_id"]),
+        ):
+            for i in bound_index.get(key, ()):
+                if i not in seen:
+                    seen.add(i)
+                    out.append((i, bounds[i]))
+        return out
+
     def course_slot_blocked(course_id: int, class_id: int, d: int, p: int) -> bool:
         if (d, p) in course_unavail.get((course_id, None), ()):
             return True
@@ -99,8 +124,9 @@ def solve(plans: list[dict], constraints: list[dict], settings: dict,
 
     def mutex_cell_blocked(les: dict, d: int, p: int) -> bool:
         tid = les["teacher_id"]
-        for i, (tids, scope) in enumerate(mutex_groups):
-            if tid not in tids or not scope.matches(les, d, p):
+        for i in mutex_at.get(tid, ()):
+            tids, scope = mutex_groups[i]
+            if not scope.matches(les, d, p):
                 continue
             for oid in tids:
                 if oid != tid and (d, p) in mutex_busy[i][oid]:
@@ -128,16 +154,15 @@ def solve(plans: list[dict], constraints: list[dict], settings: dict,
         slots = _slots(d, p, dur)
         if not all(cell_ok(les, dd, pp) for dd, pp in slots):
             return False
-        for iso in isolateds:
-            if les["class_id"] != iso.class_id or les["course_id"] != iso.course_id:
-                continue
+        iso = isolated_at.get((les["class_id"], les["course_id"]))
+        if iso is not None:
             if dur >= 2:
                 return False
             occ = isolated_periods[(iso.class_id, iso.course_id, d)]
             for _dd, pp in slots:
                 if (pp - 1) in occ or (pp + 1) in occ:
                     return False
-        for i, b in enumerate(bounds):
+        for i, b in bounds_for(les):
             if b.max_n is None:
                 continue
             add_day: dict[int, int] = defaultdict(int)
@@ -182,7 +207,7 @@ def solve(plans: list[dict], constraints: list[dict], settings: dict,
             class_busy[les["class_id"]].add((dd, pp))
             _rel_touch(les, dd, pp, add=True)
             isolated_periods[(les["class_id"], les["course_id"], dd)].add(pp)
-            for i, b in enumerate(bounds):
+            for i, b in bounds_for(les):
                 if not b.counts_cell(les, dd, pp):
                     continue
                 if b.window == "day":
@@ -202,7 +227,7 @@ def solve(plans: list[dict], constraints: list[dict], settings: dict,
             teacher_busy[tid].discard((dd, pp))
             class_busy[les["class_id"]].discard((dd, pp))
             isolated_periods[(les["class_id"], les["course_id"], dd)].discard(pp)
-            for i, b in enumerate(bounds):
+            for i, b in bounds_for(les):
                 if not b.counts_cell(les, dd, pp):
                     continue
                 if b.window == "day":
@@ -405,8 +430,9 @@ def solve(plans: list[dict], constraints: list[dict], settings: dict,
     def search(remaining: list[dict]) -> bool:
         if not remaining:
             return same_slot_ok() and bounds_min_ok()
+        window = remaining if len(remaining) <= 40 else remaining[:12]
         best_i, best_cands = -1, None
-        for i, les in enumerate(remaining):
+        for i, les in enumerate(window):
             cands = candidates(les, remaining)
             if best_cands is None or len(cands) < len(best_cands):
                 best_i, best_cands = i, cands
@@ -432,7 +458,14 @@ def solve(plans: list[dict], constraints: list[dict], settings: dict,
                 unplace_bundle(les, partners)
         return False
 
+    lockstep_tids = {tid for tids, _scope in same_groups for tid in tids}
     fixed, todo = expand_activities()
+    todo.sort(key=lambda les: (
+        -int(les["duration"]),
+        0 if (les["class_id"], les["course_id"]) in isolated_at else 1,
+        0 if les["teacher_id"] in lockstep_tids else 1,
+        int(les["id"]),
+    ))
     if search(todo):
         return {"placements": _out_cells(fixed + todo), "unplaced": []}
 

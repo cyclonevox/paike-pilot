@@ -1,19 +1,20 @@
-"""L4 现实学校 e2e：江淮实验中学开学排课。
+"""L4 现实学校 e2e：数据 + 教务口语 →（LLM）原语 → 求解器。
+
+主路径与产品一致：
+1. 灌入年级/班级/老师/科目/授课计划（`realistic_school`）
+2. 用户多轮提出限制（`realistic_scenarios.TURNS`）
+3. LLM 用现有原语组合翻译（live）或金标 JSON 代替（mock）
+4. commit/bulk 锁定后 `schedule/run`，INV + 课表语义
 
 分层：
-1. 金标约束直接落库 → 排课 → INV + 语义（证明实例可解，不经过 LLM）
-2. mock 多轮教务口语 → parse → 改计划/bulk → 排课 → 同一套语义
-3. live（可选）：真模型 GPT 5.6 Luna 走同一管道
-
-强制验收只跑 1+2；live 打 @pytest.mark.live，默认跳过。
-
-组合焦点（不是新 Effect）：
-- 「一周的一成」→ weekly_from_percent → upsert_plan.weekly_count
-- 「乐意同一时间上课」→ teachers_same_slot
+1. 金标可解：不经 LLM，证明约束集合有解
+2. mock 管道：假模型 JSON，证明锁定/求解管道
+3. live e2e：Luna 真理解；**本地 make acceptance 强制**，CI 跳过
 """
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import sys
 from pathlib import Path
@@ -114,6 +115,21 @@ def _apply_draft(client, turn: RealisticTurn, draft: dict, *, exact_types: bool)
         d for d in (draft.get("tool_drafts") or [])
         if d.get("name") and d["name"] != "upsert_constraint"
     ]
+    real.assert_no_pe_capacity_mutex(
+        list(draft.get("constraints") or []), where=turn.id)
+    if "teachers_same_slot" in turn.expect_types:
+        sames = [
+            c for c in (draft.get("constraints") or [])
+            if c.get("type") == "teachers_same_slot"
+        ]
+        assert sames, f"{turn.id}: 缺少同堂"
+        scoped = any(
+            (c.get("payload") or {}).get("class_ids")
+            or (c.get("payload") or {}).get("course_ids")
+            or c.get("classes") or c.get("courses")
+            for c in sames
+        )
+        assert scoped, f"{turn.id}: 同堂须带七年级 scope，禁止全校锁步: {sames}"
     if action_drafts:
         r = client.post("/api/tools/commit", json={"drafts": action_drafts})
         assert r.status_code == 200, r.text
@@ -159,6 +175,28 @@ def test_weekly_from_percent_matches_catalog():
     assert school.pe_weekly() == 4
     assert constraint_catalog.weekly_from_percent(10, school.SETTINGS) == 4
     assert "percent" not in constraint_catalog.type_names()
+
+
+def test_realistic_gold_is_fat_scoped_and_not_pe_mutex():
+    """金标必须够厚，且不得用体育老师互斥冒充操场容量。"""
+    gold = real.all_gold_constraints()
+    assert len(gold) >= 200, f"金标约束过瘦: {len(gold)}"
+    types = {c["type"] for c in gold}
+    assert {
+        "plan_fixed", "plan_day_bound", "plan_isolated", "plan_block",
+        "teacher_unavailable", "class_unavailable", "course_unavailable",
+        "teacher_max_per_day", "teachers_mutex", "teachers_same_slot",
+    } <= types
+    for names in real.gold_mutex_teachers():
+        pe = names & set(school.ALL_PE_TEACHERS)
+        assert len(pe) <= 1, f"金标用体育老师互斥冒充操场: {names}"
+    sames = [c for c in gold if c["type"] == "teachers_same_slot"]
+    assert len(sames) == 1
+    assert sames[0]["classes"] == school.grade_class_names(school.SAME_SLOT_GRADE)
+    mutexes = [c for c in gold if c["type"] == "teachers_mutex"]
+    assert any(c.get("courses") for c in mutexes), mutexes
+    assert len(real.TURNS) >= 5
+    assert len(real.ASK_TURNS) >= 3
 
 
 def test_realistic_school_gold_constraints_schedule(client):
@@ -210,11 +248,32 @@ def test_realistic_school_mock_vague_asks_questions(client, junior_high, monkeyp
     assert draft.get("questions")
 
 
+def test_realistic_school_mock_cannot_compose(client, junior_high, monkeypatch):
+    """操场 K=3、两师三班合班、主科上午合计——必须追问，禁止乱拆。"""
+    for turn in real.ASK_TURNS:
+        monkeypatch.setattr(
+            llm, "_default_transport",
+            lambda messages, gold=turn.mock_llm: json.dumps(gold, ensure_ascii=False),
+        )
+        r = client.post("/api/chat/parse", json={"message": turn.message})
+        assert r.status_code == 200, r.text
+        draft = r.json()
+        assert draft["understood"] is False, draft
+        assert not draft.get("constraints"), draft
+        real.assert_ask_draft(turn, draft)
+
+
 def _enable_go_luna(monkeypatch) -> None:
-    """现实学校 live：OpenCode Go + gpt-5.6-luna + 最高思考强度。"""
+    """现实学校 live：OpenCode Go + gpt-5.6-luna + 最高思考强度。
+
+    CI 无凭据则 skip；本机无凭据则失败（本地验收必须跑通这条链路）。
+    """
     go = config._opencode_api_key("opencode-go")
     if not go:
-        pytest.skip("现实学校 live 需要本机 OpenCode Go 凭据")
+        if os.environ.get("CI"):
+            pytest.skip("CI 不跑现实学校 live")
+        pytest.fail(
+            "本地 live e2e 需要 OpenCode Go 凭据（~/.local/share/opencode/auth.json）")
     monkeypatch.setattr(config, "DEEPSEEK_API_KEY", go)
     monkeypatch.setattr(config, "DEEPSEEK_BASE_URL", config.OPENCODE_GO_BASE_URL)
     monkeypatch.setattr(config, "DEEPSEEK_MODEL", "gpt-5.6-luna")
@@ -243,7 +302,7 @@ def _live_parse_turn(client, turn: RealisticTurn, history: list[dict]) -> dict:
 
 @pytest.mark.live
 def test_realistic_school_live_luna_pipeline(client, junior_high, monkeypatch):
-    """可选：GPT 5.6 Luna（xhigh）理解开学排课通知后，确定性求解仍满足语义。"""
+    """本地强制：学校数据 + 开学通知 → Luna 拆原语 → 求解器 → 语义。"""
     _enable_go_luna(monkeypatch)
     ids = junior_high
     history: list[dict] = []
@@ -264,3 +323,16 @@ def test_realistic_school_live_vague(client, junior_high, monkeypatch):
     assert draft["understood"] is False or draft.get("questions")
     if draft.get("constraints"):
         assert draft.get("questions") or draft["understood"] is False
+
+
+@pytest.mark.live
+def test_realistic_school_live_cannot_compose(client, junior_high, monkeypatch):
+    """本地强制：场地 K≥2、合班、多门合计不得编 type / 不得用互斥冒充容量。"""
+    _enable_go_luna(monkeypatch)
+    for turn in real.ASK_TURNS:
+        r = client.post("/api/chat/parse", json={"message": turn.message})
+        assert r.status_code == 200, r.text
+        draft = r.json()
+        real.assert_ask_draft(turn, draft)
+        # 追问轮禁止落库，避免错误互斥污染后续求解
+        assert not (draft.get("understood") and draft.get("constraints")), draft

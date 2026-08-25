@@ -28,7 +28,9 @@ LLM（DeepSeek）只把自然语言翻译成结构化约束 / 工具草案，**�
 5b. **落库双校验门禁**：`run_schedule` / `POST /schedule/run` 落库前必须
    `verify_effects` + `verify_timetable` 双绿；失败不得将新 run 标为 `is_current`。
    `partial`（有 unplaced 但硬约束满足）允许 current；`hard_infeasible` 禁止。
-6. **测试不依赖真实 API Key**：LLM 测试 mock transport；live 测试打 `@pytest.mark.live`。
+6. **CI / `make test` 不依赖真实 API Key**：LLM 用 mock；`@pytest.mark.live` 在这两处不跑。
+   **本地 `make acceptance` 必须跑现实学校 live e2e**（数据 + 教务口语 → Luna 拆原语 → 求解器）。
+   无 OpenCode Go 凭据则失败，不得 skip。古怪场景 live 仍可选。
 7. **工具链不外溢**：python 依赖只装在项目 `server/.venv/` 内，不安装到系统目录。
 8. **文档同步**：改数据模型/API/约束类型 → 同 commit 更新 ARCHITECTURE.md；
    改原语闭包 → 同 commit 更新 PRIMITIVES.md；
@@ -38,8 +40,8 @@ LLM（DeepSeek）只把自然语言翻译成结构化约束 / 工具草案，**�
 ## 常用命令
 ```bash
 make setup                                 # 依赖（含 ruff）
-make lint && make test                     # 与 CI 对齐的本地门禁
-make acceptance                            # 一键验收
+make lint && make test                     # 与 CI 对齐的本地门禁（不含 live）
+make acceptance                            # 一键验收（本机含 Luna e2e）
 make docker-up                             # API :8000
 server/.venv/bin/python server/run.py      # 起后端 :8000
 ```
