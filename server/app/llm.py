@@ -7,6 +7,7 @@ System prompt 来自 llm_skills（catalog 生成），与 UI/校验同源。
 from __future__ import annotations
 
 import json
+import re
 
 import httpx
 
@@ -75,12 +76,116 @@ def build_messages(message: str, context: dict, history: list | None = None) -> 
     return msgs
 
 
+def extract_responses_text(data: dict) -> str:
+    """从 OpenAI Responses API JSON 取出模型文本。"""
+    if not isinstance(data, dict):
+        raise LLMError("大模型返回格式异常，请重试")
+    direct = data.get("output_text")
+    if isinstance(direct, str) and direct.strip():
+        return direct
+    chunks: list[str] = []
+    for item in data.get("output") or []:
+        if not isinstance(item, dict):
+            continue
+        if item.get("type") == "message":
+            for part in item.get("content") or []:
+                if not isinstance(part, dict):
+                    continue
+                if part.get("type") in ("output_text", "text"):
+                    chunks.append(str(part.get("text") or ""))
+        elif item.get("type") in ("output_text", "text") and item.get("text"):
+            chunks.append(str(item["text"]))
+    joined = "".join(chunks).strip()
+    if not joined:
+        raise LLMError("大模型没有返回可解析的文本，请重试")
+    return joined
+
+
+def parse_json_content(raw_text: str) -> dict:
+    """解析模型文本为 JSON 对象；容忍 markdown 代码围栏。"""
+    text = (raw_text or "").strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text, count=1)
+        text = re.sub(r"\s*```$", "", text)
+        text = text.strip()
+    try:
+        raw = json.loads(text)
+    except (json.JSONDecodeError, TypeError) as e:
+        raise LLMError("大模型返回的内容不是有效 JSON，请重试") from e
+    if not isinstance(raw, dict):
+        raise LLMError("大模型返回格式异常，请重试")
+    return raw
+
+
+def _split_system(messages: list[dict]) -> tuple[str, list[dict]]:
+    instructions = ""
+    rest: list[dict] = []
+    for m in messages:
+        if m.get("role") == "system" and not instructions:
+            instructions = str(m.get("content") or "")
+        else:
+            rest.append(m)
+    return instructions, rest
+
+
+def _post_llm(url: str, payload: dict) -> dict:
+    try:
+        resp = httpx.post(
+            url,
+            headers={"Authorization": f"Bearer {config.DEEPSEEK_API_KEY}"},
+            json=payload,
+            timeout=config.LLM_TIMEOUT_SECONDS,
+        )
+        resp.raise_for_status()
+    except httpx.HTTPStatusError as e:
+        detail = ""
+        try:
+            detail = (e.response.text or "")[:300]
+        except Exception:
+            detail = ""
+        suffix = f"：{detail}" if detail else ""
+        raise LLMError(
+            f"大模型接口返回错误：HTTP {e.response.status_code}{suffix}") from e
+    except httpx.HTTPError as e:
+        raise LLMError(f"无法连接大模型接口：{e}") from e
+    data = resp.json()
+    if not isinstance(data, dict):
+        raise LLMError("大模型返回格式异常，请重试")
+    return data
+
+
 def _default_transport(messages: list[dict]) -> str:
-    """生产传输：调 DeepSeek /chat/completions，返回 content 字符串。"""
+    """生产传输：OpenAI 兼容 chat/completions，或 gpt-5/Luna 的 Responses API。"""
     if not config.DEEPSEEK_API_KEY:
         raise LLMError(
             "未配置大模型凭据：请在 server/.env 填写 DEEPSEEK_API_KEY，"
             "或在本机安装并登录 OpenCode Zen/Go（将自动复用其 Key）")
+    base = (config.DEEPSEEK_BASE_URL or "").rstrip("/")
+    if config.uses_responses_api():
+        instructions, rest = _split_system(messages)
+        rest = [dict(m) for m in rest]
+        # OpenAI json_object：input 里必须出现单词 json（instructions 不算）
+        if rest:
+            last = dict(rest[-1])
+            content = str(last.get("content") or "")
+            if "json" not in content.lower():
+                last["content"] = content + "\n\n请只输出 JSON 对象。"
+                rest[-1] = last
+        else:
+            rest = [{"role": "user", "content": "请只输出 JSON 对象。"}]
+        payload: dict = {
+            "model": config.DEEPSEEK_MODEL,
+            "input": rest,
+            "stream": False,
+            "max_output_tokens": config.LLM_MAX_OUTPUT_TOKENS,
+            "text": {"format": {"type": "json_object"}},
+        }
+        if instructions:
+            payload["instructions"] = instructions
+        if config.LLM_REASONING_EFFORT:
+            payload["reasoning"] = {"effort": config.LLM_REASONING_EFFORT}
+        data = _post_llm(f"{base}/responses", payload)
+        return extract_responses_text(data)
     payload = {
         "model": config.DEEPSEEK_MODEL,
         "messages": messages,
@@ -88,18 +193,11 @@ def _default_transport(messages: list[dict]) -> str:
         "temperature": 0.1,
         "stream": False,
     }
+    data = _post_llm(f"{base}/chat/completions", payload)
     try:
-        resp = httpx.post(
-            f"{config.DEEPSEEK_BASE_URL}/chat/completions",
-            headers={"Authorization": f"Bearer {config.DEEPSEEK_API_KEY}"},
-            json=payload, timeout=60,
-        )
-        resp.raise_for_status()
-    except httpx.HTTPStatusError as e:
-        raise LLMError(f"大模型接口返回错误：HTTP {e.response.status_code}") from e
-    except httpx.HTTPError as e:
-        raise LLMError(f"无法连接大模型接口：{e}") from e
-    return resp.json()["choices"][0]["message"]["content"]
+        return data["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError) as e:
+        raise LLMError("大模型返回格式异常，请重试") from e
 
 
 def _find_id(names_to_id: dict[str, int], name: str) -> int | None | str:
@@ -433,12 +531,7 @@ def parse_constraints(
         raise LLMError("消息不能为空")
     send = transport or _default_transport
     raw_text = send(build_messages(message, context, history=history))
-    try:
-        raw = json.loads(raw_text)
-    except (json.JSONDecodeError, TypeError) as e:
-        raise LLMError("大模型返回的内容不是有效 JSON，请重试") from e
-    if not isinstance(raw, dict):
-        raise LLMError("大模型返回格式异常，请重试")
+    raw = parse_json_content(raw_text)
     return _normalize(raw, context)
 
 

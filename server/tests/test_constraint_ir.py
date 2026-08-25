@@ -121,6 +121,10 @@ def test_skill_matches_catalog():
     assert "组合示例" in text
     assert "类推" in text
     assert "一成" in text  # 百分比靠拼 weekly_count，非机械规则表
+    assert "乐意" in text
+    assert "升旗" in text
+    assert "拼不出来" in text
+    assert constraint_catalog.weekly_from_percent(10, SETTINGS) == 4
     doc = (ROOT / "docs" / "LLM.md").read_text(encoding="utf-8")
     assert llm_skills.build_llm_doc() == doc
     assert constraint_catalog.llm_orchestration_guide() in doc

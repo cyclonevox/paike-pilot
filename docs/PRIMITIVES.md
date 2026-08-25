@@ -24,7 +24,7 @@
 | AvoidClashes | 老师/班级不撞课 | 引擎 INV-1/2 | **keep 内建** |
 | AssignTime | 班会/升旗钉死 | `plan_fixed` → FixLesson | **keep** |
 | PreferTimes | 主科尽量上午、体美尽量下午 | 无（软） | **defer**；硬需求用 ForbidCourse 禁时段 |
-| LinkEvents | 合班排练同堂 | `teachers_same_slot` → SameSlot | **keep** |
+| LinkEvents | 合班排练同堂；乐意跟某某同一时间上课 | `teachers_same_slot` → SameSlot | **keep**（乐意本期当硬同堂；无 PreferTimes） |
 | Teachers not overlapping | 操场/机房老师别撞 | `teachers_mutex` → MutexTeachers | **keep**（教室本身 rejected） |
 | LimitBusyTimes | 老师每天最多 N 节；某课每天至多/至少 N 节 | `teacher_max_per_day` / `plan_day_bound` → **Bound** | **active** |
 | SpreadEvents | 语文不要连着上 | `plan_isolated` → **Isolated** | **active**（仅禁相邻） |
@@ -34,6 +34,37 @@
 | 教室 / 走班 | 专用教室、新高考走班 | 非目标 | **rejected** |
 
 中学里「每天几节」是**基数**，「连不连排」是**形状**，不要合成一条原语。
+覆盖面靠**组合**，不靠给每句教务口语加 type。求解器只实现 §3 的 Effect。
+
+### 2.1 组合覆盖（先拼，不新增 Effect）
+
+| 教务口语（举例） | 组合 |
+|---|---|
+| 乐意/必须跟某某同一时间；合班排练；实习教师跟听 | SameSlot（可加 course/class/节次窗） |
+| 操场/机房/实验室轮流；专用教室只有一间 | MutexTeachers（使用该室的老师） |
+| 上午不能撞、下午可以 | Mutex + RelScope.slots |
+| 全校升旗/眼保健操/全体教研空出某节 | 各班 ForbidClass，或全体 ForbidTeacher（放置等价） |
+| 秋游/运动会/外出半天；走读生周五最后一节不排 | ForbidClass |
+| 教研/监考/迟到早退/行政会 | ForbidTeacher |
+| 体育不排头尾/不排上午/不排第 5 节；主科不排每天最后一节 | ForbidCourse（禁的是课，不是老师） |
+| 主科硬性只排上午 | ForbidCourse 禁下午（「尽量」不是硬约束 → 本期追问） |
+| 考试周停音美；某天不排实验 | ForbidCourse 那些天 |
+| 班会/公开课/听课钉死 | FixLesson |
+| 钉死后再空出邻格（班会后不排体育） | FixLesson + ForbidCourse/ForbidClass |
+| 每天都有 / 每天恰好一节 / 副科每天至多一节 | Bound day min/max；周课时对不上先改配额 |
+| 某课上午至多 N 节 | Bound + 节次窗 |
+| 老师每天最多 N 节；兼课别排太满 | Bound(teacher, day, max) |
+| 不要连排 | Isolated |
+| 实验/体育两连堂 | Block；余数仍是单节 |
+| 占一周 X%；两周 M 节折每周 | 算术 → 改 `weekly_count`（INV-4 排满） |
+| 加班加课、改任课老师 | upsert_*，不是约束 |
+| 一师多科 | 多条 plan，INV-1 自然错开 |
+
+连堂与禁相邻、Bound.max < Block.size，是组合非法，不是缺 type。
+
+### 2.2 拼不出来（本期追问，禁止编 type）
+
+空堂过多、连续上课不超过 N、课与课先后（体育后不排数学）、多门课合计上限（上午主科一共至多 3）、一组人同时最多 K 个（K≥2）、教室库存、走班、软偏好权重。
 
 ---
 
@@ -107,7 +138,7 @@
 | 走班 / 学生集合 | 非目标 |
 | PreferTimes 软偏好 | 未产品化；硬「体育不排前三节」用 ForbidCourse |
 | LimitIdleTimes / 跨天跨度 | 非 MVP |
-| 百分比课时 | LLM + `weekly_count` |
+| 百分比课时 | LLM 算术：`N = round(天数×每天节数×p/100)`，再 `upsert_plan` 改 `weekly_count`；排满靠 INV-4 | **rejected as Effect** |
 | Isolated.max_per_day | 与 Bound 重复，不做 |
 
 ---

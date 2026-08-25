@@ -68,12 +68,26 @@ def _bulk_body(draft_constraints: list[dict]) -> list[dict]:
 
 
 def _run_pipeline(client, seeded, draft: dict, scenario: WeirdScenario) -> None:
-    assert draft["understood"] is True
-    types = {c["type"] for c in draft["constraints"]}
+    assert draft["understood"] is True, draft
+    types = {c["type"] for c in draft.get("constraints") or []}
     assert types == set(scenario.expect_types), (
         f"{scenario.id}: 类型集合 {types} != {set(scenario.expect_types)}")
-    r = client.post("/api/constraints/bulk", json=_bulk_body(draft["constraints"]))
-    assert r.status_code == 201, r.text
+    action_names = {a.get("name") for a in draft.get("actions") or []}
+    td_names = {d.get("name") for d in draft.get("tool_drafts") or []}
+    if scenario.expect_actions:
+        assert scenario.expect_actions <= (action_names | td_names), (
+            f"{scenario.id}: 缺少工具 {set(scenario.expect_actions) - (action_names | td_names)}")
+        action_drafts = [
+            d for d in (draft.get("tool_drafts") or [])
+            if d.get("name") and d["name"] != "upsert_constraint"
+        ]
+        if action_drafts:
+            r = client.post("/api/tools/commit", json={"drafts": action_drafts})
+            assert r.status_code == 200, r.text
+            assert r.json()["ok"], r.text
+    if draft.get("constraints"):
+        r = client.post("/api/constraints/bulk", json=_bulk_body(draft["constraints"]))
+        assert r.status_code == 201, r.text
     r = client.post("/api/schedule/run", json={"seed": 42, "max_backtracks": 20000})
     assert r.status_code == 200, r.text
     body = r.json()
@@ -119,14 +133,27 @@ def test_weird_live_decompose_and_schedule(client, seeded, scenario):
     assert r.status_code == 200, r.text
     draft = r.json()
     assert draft["understood"] is True, draft
-    types = {c["type"] for c in draft["constraints"]}
+    types = {c["type"] for c in (draft.get("constraints") or [])}
     unknown = types - ALLOWED_TYPES
     assert not unknown, f"未知约束类型: {unknown}"
     missing = set(scenario.expect_types) - types
     assert not missing, f"缺少期望原语 {missing}；实际 {types}；草案={draft}"
-    # live：允许模型多拆；类型覆盖即可，再走同一管道语义断言
-    r = client.post("/api/constraints/bulk", json=_bulk_body(draft["constraints"]))
-    assert r.status_code == 201, r.text
+    if scenario.expect_actions:
+        action_names = {a.get("name") for a in draft.get("actions") or []}
+        td_names = {d.get("name") for d in draft.get("tool_drafts") or []}
+        assert scenario.expect_actions <= (action_names | td_names), (
+            f"缺少工具 {set(scenario.expect_actions) - (action_names | td_names)}；草案={draft}")
+        action_drafts = [
+            d for d in (draft.get("tool_drafts") or [])
+            if d.get("name") and d["name"] != "upsert_constraint"
+        ]
+        if action_drafts:
+            r = client.post("/api/tools/commit", json={"drafts": action_drafts})
+            assert r.status_code == 200, r.text
+            assert r.json()["ok"], r.text
+    if draft.get("constraints"):
+        r = client.post("/api/constraints/bulk", json=_bulk_body(draft["constraints"]))
+        assert r.status_code == 201, r.text
     r = client.post("/api/schedule/run", json={"seed": 42, "max_backtracks": 20000})
     assert r.status_code == 200, r.text
     if scenario.require_full_place:

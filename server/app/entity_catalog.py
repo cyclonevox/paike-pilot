@@ -110,9 +110,9 @@ ENTITIES: dict[str, EntityType] = {
         fields=("class_id", "course_id", "teacher_id", "weekly_count"),
         required=("class_id", "course_id", "teacher_id", "weekly_count"),
         llm_fragment=(
-            '新建计划：{"tool":"upsert_plan","args":'
+            '新建或改计划：{"tool":"upsert_plan","args":'
             '{"class":"三年级1班","course":"三年级·数学","teacher":"张建国","weekly_count":5}}'
-            '（也可用 class_id/course_id/teacher_id）'
+            '（也可用 class_id/course_id/teacher_id；该班该课已有计划则更新周课时/任课老师）'
         ),
         validate=_v_plan,
     ),

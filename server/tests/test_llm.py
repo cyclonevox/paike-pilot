@@ -184,6 +184,62 @@ def test_invalid_json_raises():
         llm.parse_constraints("随便", CONTEXT, transport=lambda m: "这不是JSON")
 
 
+def test_parse_json_strips_markdown_fences():
+    fenced = '```json\n{"understood": true, "summary": "x", "constraints": [], "questions": ["q"]}\n```'
+    raw = llm.parse_json_content(fenced)
+    assert raw["understood"] is True and raw["questions"] == ["q"]
+
+
+def test_extract_responses_text_from_output_message():
+    data = {
+        "output": [
+            {"type": "reasoning", "summary": []},
+            {"type": "message", "content": [
+                {"type": "output_text", "text": '{"ok": true}'},
+            ]},
+        ]
+    }
+    assert llm.extract_responses_text(data) == '{"ok": true}'
+
+
+def test_luna_transport_posts_responses_api(monkeypatch):
+    captured = {}
+
+    class _Resp:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"output_text": '{"understood":true,"summary":"ok","constraints":[],"questions":["q"]}'}
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        captured["url"] = url
+        captured["json"] = json
+        captured["timeout"] = timeout
+        return _Resp()
+
+    monkeypatch.setattr(llm.httpx, "post", fake_post)
+    monkeypatch.setattr(config, "DEEPSEEK_API_KEY", "sk-test")
+    monkeypatch.setattr(config, "DEEPSEEK_BASE_URL", "https://opencode.ai/zen/go/v1")
+    monkeypatch.setattr(config, "DEEPSEEK_MODEL", "gpt-5.6-luna")
+    monkeypatch.setattr(config, "LLM_REASONING_EFFORT", "xhigh")
+    monkeypatch.setattr(config, "LLM_TIMEOUT_SECONDS", 240.0)
+    monkeypatch.setattr(config, "LLM_MAX_OUTPUT_TOKENS", 16000)
+
+    text = llm._default_transport([
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "user-msg"},
+    ])
+    assert captured["url"] == "https://opencode.ai/zen/go/v1/responses"
+    body = captured["json"]
+    assert body["model"] == "gpt-5.6-luna"
+    assert body["instructions"] == "sys"
+    assert body["input"] == [{"role": "user", "content": "user-msg\n\n请只输出 JSON 对象。"}]
+    assert body["reasoning"]["effort"] == "xhigh"
+    assert body["text"]["format"]["type"] == "json_object"
+    assert "understood" in text
+
+
 def test_chat_api_without_key_returns_503(client, monkeypatch):
     monkeypatch.setattr(config, "DEEPSEEK_API_KEY", "")
     r = client.post("/api/chat/parse", json={"message": "测试"})

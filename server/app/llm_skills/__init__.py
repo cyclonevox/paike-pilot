@@ -48,7 +48,7 @@ def build_scheduling_skill() -> str:
 - 节次从 1 起；上午 / 下午 / 全天的具体节次范围以用户消息「排课设置」为准。
 - 课程名单形如「三年级·数学」；短名多义时写全称。
 - 排课条件 → `constraints`；建改主数据 → `actions`（upsert_* / delete_*）。
-- 一句话多意图就拆多条；追问/修正结合历史给出完整最终意图。
+- 一句话多意图就拆多条；多轮结合历史理解指代，但只输出本轮新增或修正。
 - 积木不够用或指代不清 → `understood=false`，把缺口写进 `questions`。
 
 ## 编排口径（选型与调用；必须遵守）
@@ -59,10 +59,10 @@ def build_scheduling_skill() -> str:
    → `teacher_unavailable`（老师 + day + 下午节次）
 2. 「体育别排上午」
    → `course_unavailable`（禁的是课程时段，不是老师/班级不可用）
-3. 「王志强和李秀兰的音乐课必须同堂」
-   → `teachers_same_slot` + `courses`（只绑该课；全省略 scope=整周全部课）
-4. 「体育大概占一周的一成」
-   → 用「排课设置」里的天数×节数估周总格，得到约 N 节 → `upsert_plan`（`weekly_count=N`）；
+3. 「王志强和李秀兰的音乐课必须同堂」/「陈静乐意跟刘洋都在同一时间上课」
+   → `teachers_same_slot`（可加 courses；全省略=整周全部课；乐意本期当硬同堂）
+4. 「体育大概占一周的一成 / 至少百分之十」
+   → N = round(天数×每天节数×百分比/100) → 各班已有该课计划 `upsert_plan`（`weekly_count=N`）；
    不必发明百分比约束类型
 5. 「帮我加一个三年级4班，并挂上数学每周5节」
    → `upsert_class` + `upsert_plan`（两条 actions）
@@ -86,6 +86,18 @@ def build_scheduling_skill() -> str:
     → `understood=false`，追问保留连堂还是禁相邻（二者不能同时）
 15. 「语文尽量排上午」
     → 未说死则追问是否硬性禁止下午；硬性禁止才 `course_unavailable` 禁下午
+16. 「全校周三第1节升旗，那一节都空着」
+    → 每个班一条 `class_unavailable`（不要新 type）
+17. 「语数英都不要排每天第8节」
+    → 三门课各一条 `course_unavailable` 禁第8节
+18. 「音乐美术上午不能同时，下午可以」
+    → `teachers_mutex` + 上午节次窗
+19. 「三年级1班语文钉在周四第3节方便听课，而且语文不要连排」
+    → `plan_fixed` + `plan_isolated`
+20. 「体育按两周6节算，改成每周3节」
+    → 各班该课 `upsert_plan`（算术，不是约束）
+21. 「张老师空堂别太多 / 体育后面别排数学 / 上午主科一共至多3节」
+    → `understood=false`（现有积木拼不出来）
 
 ## 可用工具（后端 Tool 总线）
 - 读：list_entities / list_constraints / get_schedule / list_runs

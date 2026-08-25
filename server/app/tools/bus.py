@@ -210,6 +210,14 @@ def upsert_plan(conn: sqlite3.Connection, args: dict, *, commit: bool = False) -
     item_id = clean_args.get("id")
     row = entity_catalog.prepare_row("plan", clean_args)
     entity_catalog.validate_entity(conn, "plan", row)
+    if item_id is None:
+        existing = db.row(
+            conn,
+            "SELECT id FROM plans WHERE class_id = ? AND course_id = ?",
+            (row["class_id"], row["course_id"]),
+        )
+        if existing:
+            item_id = existing["id"]
     try:
         if item_id is not None:
             item = db.update(conn, "plans", int(item_id), row)

@@ -90,6 +90,9 @@ LLM 解析结果是**草案（draft）**。调用方确认后才写入 `constrai
 默认 `duration=1` 的单节；`plan_block` 要求至少 K 次 `size` 连堂时，切成
 `K` 个 `duration=size` 活动 + 余数单节。`K×size` 超过剩余周课时（扣固定课后）
 → 硬不可行，禁止静默降级成单节。
+「占一周的 X%」不是约束类型：调用方/LLM 用 `weekly_from_percent` 得到 N，再
+`upsert_plan` 更新该班该课的 `weekly_count`。`upsert_plan` 按 `(class_id, course_id)`
+插入或更新。
 删除 plan 会级联删除指向该 (class_id, course_id) 的 `plan_fixed` 约束。
 
 ### 3.2 constraints（约束表）
@@ -222,8 +225,11 @@ GET /api/export/timetable.xlsx → openpyxl：每班一张 sheet + 教师总表 
 ### 5.5 LLM 凭据来源与安全
 两种来源，任一即可（`config.py` 启动时解析，显式配置优先）：
 1. 显式：`server/.env` 的 `DEEPSEEK_API_KEY`（gitignore）。
-2. 自动发现：本机 OpenCode 凭据，优先 Zen，默认模型 `deepseek-v4-flash-free`。
+2. 自动发现：本机 OpenCode 凭据。优先 Zen（`https://opencode.ai/zen/v1`，
+   默认 `deepseek-v4-flash-free`）；仅有 Go 时走 `https://opencode.ai/zen/go/v1`，
+   默认 `gpt-5.6-luna`（Responses API；`LLM_REASONING_EFFORT` 默认 `xhigh`）。
 
+`gpt-5*` / `grok-*` 走 `/responses`，其余走 `/chat/completions`。
 Key 只存后端；`/api/health` 只报告 provider 与模型名，不返回 Key。
 
 ---
@@ -273,6 +279,8 @@ paike-pilot/
 ├── AGENTS.md                     # 给 AI 代理的开发守则
 ├── harness/                      # 防走偏设施（见 ACCEPTANCE.md）
 │   ├── fixtures.py
+│   ├── realistic_school.py / realistic_scenarios.py  # 初中开学排课 e2e
+│   ├── weird_scenarios.py
 │   ├── verify_timetable.py
 │   ├── verify_effects.py
 │   └── run_acceptance.sh

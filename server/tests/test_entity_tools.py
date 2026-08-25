@@ -66,6 +66,32 @@ def test_upsert_plan_and_schedule(client, seeded):
     assert run["unplaced_count"] == 0
 
 
+def test_upsert_plan_updates_existing_weekly_count(client, seeded):
+    """已有 (班级, 课程) 再 upsert_plan 是改配额，不是插入冲突。"""
+    ids = seeded
+    cid = ids["classes"]["三年级1班"]
+    kid = ids["courses"].get("三年级·数学") or ids["courses"]["数学"]
+    tid = ids["teachers"]["张建国"]
+    before = [p for p in client.get("/api/plans").json()
+              if p["class_id"] == cid and p["course_id"] == kid]
+    assert len(before) == 1
+    old_n = int(before[0]["weekly_count"])
+    new_n = old_n + 1
+    r = client.post("/api/tools/commit", json={"drafts": [{
+        "name": "upsert_plan",
+        "args": {
+            "class_id": cid, "course_id": kid,
+            "teacher_id": tid, "weekly_count": new_n,
+        },
+    }]})
+    assert r.json()["ok"], r.text
+    after = [p for p in client.get("/api/plans").json()
+             if p["class_id"] == cid and p["course_id"] == kid]
+    assert len(after) == 1
+    assert int(after[0]["weekly_count"]) == new_n
+    assert after[0]["id"] == before[0]["id"]
+
+
 def test_skill_includes_entities():
     text = llm_skills.build_scheduling_skill()
     assert "upsert_class" in text and "upsert_plan" in text

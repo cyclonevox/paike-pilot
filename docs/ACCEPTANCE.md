@@ -100,7 +100,9 @@
 - 未配置 API Key → 503 且提示配置方法。
 - **多轮上下文**：`history` 出现在 system 与本轮 user 之间；`POST /api/chat/parse` 接受 `history`。
 - **古怪需求原语拆解**（`harness/weird_scenarios.py` + `test_weird_decompose.py`）：
-  mock 金标强制：话术→原语组合→bulk→排课→INV + 场景语义断言；含糊话术须追问。
+  mock 金标强制：话术→原语**组合**→bulk/commit→排课→INV + 场景语义断言；
+  含糊话术与「现有积木拼不出来」须追问。覆盖升旗空节、主科禁尾节、连堂、每天节数、
+  节次窗互斥、两周折每周、百分比改配额等；不是为每句口语加 type。
 - **主数据工具**：Skill 含 `upsert_*` / `delete_*`；mock「加班/加课」→ `actions`→`tool_drafts`→commit。
 - `GET /api/meta/views` 提供列表列与课表轴。
 
@@ -120,6 +122,21 @@
 
 **二期增补（`test_entity_tools.py`）**：mock LLM 产出 `upsert_class`/`upsert_course` →
 `tools/commit` → 再 `upsert_plan` → `schedule/run` → verify PASS。
+
+### L4b 现实学校 e2e（`harness/realistic_school.py` + `test_realistic_e2e.py`）
+模拟一所初中开学排课（七/八/九各 2 班共 6 班、22 位老师，含一师多科）。
+种子体育周课时偏低；「一周的一成」用 `weekly_from_percent` 改 `weekly_count`，
+不是新约束类型。乐意同一时间上课用已有 `teachers_same_slot`。
+
+1. **金标可解**：不经 LLM，体育配额已按一成写成数字，把教务规则编译成 locked 约束
+   → `schedule/run` 全排 → `verify_timetable` PASS → 语义断言（班会钉格、语数英每天、
+   语文不连排、体育禁第1–2节且排满一成、陈静/刘洋同堂、教研/比赛空档、
+   操场/机房互斥、物理两连堂、一师多科等）。
+2. **mock 多轮口语**：五轮教务通知（先改体育计划，再约束）→ `/chat/parse`
+   （金标 JSON）→ `tools/commit` 改计划 / bulk 锁定 → 同一套排课 + INV + 语义；
+   含糊话术须追问。
+3. **live（可选）**：真模型（OpenCode Go `gpt-5.6-luna`，思考强度 `xhigh`）
+   走同一管道；类型须覆盖期望原语，允许多拆。强制验收不跑 live。
 
 ---
 
@@ -146,6 +163,10 @@ server/.venv/bin/python -m pytest -m live server/tests   # 可选：真实 DeepS
 1. **古怪场景套件**（`server/tests/test_weird_decompose.py`）：对 `harness/weird_scenarios.py`
    中可解话术真实调模型 → 期望原语类型 ⊆ 草案 → bulk → 排课 → verify + 语义断言；
    含糊话术须 `understood=false` 或 `questions` 非空。
-2. **旧烟测**：`test_live_deepseek_parse` 仍解析一句简单不可用（容忍模型波动）。
+2. **现实学校套件**（`server/tests/test_realistic_e2e.py`）：强制 OpenCode Go
+   `gpt-5.6-luna`（Responses API + `reasoning.effort=xhigh`）理解开学排课通知
+   → bulk → 排课 → INV + 语义。无 Go 凭据则 skip。
+3. **旧烟测**：`test_live_deepseek_parse` 仍解析一句简单不可用（容忍模型波动）。
 
-凭据任一即可：`DEEPSEEK_API_KEY`，或本机 OpenCode Zen/Go 自动发现（config.py 解析，默认 Zen `deepseek-v4-flash-free`）。
+凭据：`DEEPSEEK_API_KEY`，或本机 OpenCode Zen/Go 自动发现。仅有 Go 登录时默认
+端点 `https://opencode.ai/zen/go/v1`、模型 `gpt-5.6-luna`。

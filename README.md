@@ -14,8 +14,9 @@ AI 辅助排课**工具**：录入老师 / 班级 / 课程 / 授课计划 → �
 ```bash
 make setup
 
-# 大模型凭据：本机已登录 OpenCode（Zen 优先，否则 Go）则【零配置】，自动复用其 Key
-# （端点 opencode.ai/zen/v1，默认模型 deepseek-v4-flash-free）。
+# 大模型凭据：本机已登录 OpenCode 则【零配置】，自动复用其 Key。
+#   Zen：opencode.ai/zen/v1 ，默认 deepseek-v4-flash-free。
+#   仅有 Go：opencode.ai/zen/go/v1 ，默认 gpt-5.6-luna。
 # 无 OpenCode 时：cp server/.env.example server/.env 并填入 DEEPSEEK_API_KEY
 
 server/.venv/bin/python server/run.py   # API :8000 ，文档 /docs
