@@ -132,7 +132,8 @@ CASES: list[PrimitiveCase] = [
             {"teacher_id": 1, "class_id": 1, "course_id": 1, "id": 1, "day": 1, "period": 2},
             {"teacher_id": 1, "class_id": 1, "course_id": 1, "id": 1, "day": 1, "period": 3},
         ],
-        violate_effects_factory=lambda: [ir.CapTeacherDay(1, 2)],
+        violate_effects_factory=lambda: [
+            ir.Bound(role="teacher", entity_id=1, window="day", min_n=None, max_n=2)],
     ),
     PrimitiveCase(
         id="mutex_full_ok",
@@ -238,23 +239,115 @@ CASES: list[PrimitiveCase] = [
         violate_effects_factory=lambda: [ir.Block(1, 1, 2, 1)],
     ),
     PrimitiveCase(
-        id="bound_max_only", status="planned", summary="Bound 仅 max",
-        planned_note="见 docs/PRIMITIVES.md §3.3"),
+        id="bound_max_only",
+        status="active",
+        summary="某课每天至多 1 节（副科）",
+        plans=[_plan(1, 1, 1, 1, n=4)],
+        constraint_rows=[{
+            "type": "plan_day_bound", "hard": 1,
+            "class_id": 1, "course_id": 1, "value": 1,
+        }],
+        seed=2,
+    ),
     PrimitiveCase(
-        id="bound_min_only", status="planned", summary="Bound 仅 min",
-        planned_note="见 docs/PRIMITIVES.md §3.3"),
+        id="bound_max_violate",
+        status="active",
+        summary="同日 2 节超过每天至多 1",
+        violate_placements=[
+            {"teacher_id": 1, "class_id": 1, "course_id": 1, "id": 1, "day": 1, "period": 1},
+            {"teacher_id": 1, "class_id": 1, "course_id": 1, "id": 1, "day": 1, "period": 3},
+        ],
+        violate_effects_factory=lambda: [ir.Bound(
+            role="course", entity_id=1, window="day", min_n=None, max_n=1,
+            scope=ir.TeacherRelScope(class_ids=frozenset({1})))],
+    ),
     PrimitiveCase(
-        id="bound_both", status="planned", summary="Bound 双端",
-        planned_note="见 docs/PRIMITIVES.md §3.3"),
+        id="bound_min_only",
+        status="active",
+        summary="每天至少 1 节（语数英每天都有）",
+        plans=[_plan(1, 1, 1, 1, n=5)],
+        constraint_rows=[{
+            "type": "plan_day_bound", "hard": 1,
+            "class_id": 1, "course_id": 1, "payload": {"min": 1},
+        }],
+        seed=2,
+        max_backtracks=30000,
+    ),
     PrimitiveCase(
-        id="bound_course_role", status="planned", summary="Bound role=course",
-        planned_note="见 docs/PRIMITIVES.md §3.3"),
+        id="bound_min_violate",
+        status="active",
+        summary="只覆盖 2 天，每天至少 1 应 FAIL",
+        violate_placements=[
+            {"teacher_id": 1, "class_id": 1, "course_id": 1, "id": 1, "day": 1, "period": 1},
+            {"teacher_id": 1, "class_id": 1, "course_id": 1, "id": 1, "day": 2, "period": 1},
+        ],
+        violate_effects_factory=lambda: [ir.Bound(
+            role="course", entity_id=1, window="day", min_n=1, max_n=None,
+            scope=ir.TeacherRelScope(class_ids=frozenset({1})))],
+    ),
     PrimitiveCase(
-        id="bound_with_scope", status="planned", summary="Bound + RelScope",
-        planned_note="见 docs/PRIMITIVES.md §3.3"),
+        id="bound_both",
+        status="active",
+        summary="每天恰 1 节（min=max=1，周 5 节）",
+        plans=[_plan(1, 1, 1, 1, n=5)],
+        constraint_rows=[{
+            "type": "plan_day_bound", "hard": 1,
+            "class_id": 1, "course_id": 1, "payload": {"min": 1, "max": 1},
+        }],
+        seed=3,
+        max_backtracks=30000,
+    ),
     PrimitiveCase(
-        id="isolated_no_adjacent", status="planned", summary="Isolated",
-        planned_note="见 docs/PRIMITIVES.md §3.4"),
+        id="bound_course_role",
+        status="active",
+        summary="Bound 只限一班：另一班同课可同日多节",
+        plans=[_plan(1, 1, 1, 1, n=3), _plan(2, 2, 1, 2, n=3)],
+        constraint_rows=[{
+            "type": "plan_day_bound", "hard": 1,
+            "class_id": 1, "course_id": 1, "value": 1,
+        }],
+        seed=5,
+    ),
+    PrimitiveCase(
+        id="bound_with_scope",
+        status="active",
+        summary="上午窗每天至多 2 节（下午禁排，逼进窗内）",
+        plans=[_plan(1, 1, 1, 1, n=6)],
+        constraint_rows=[
+            {
+                "type": "course_unavailable", "hard": 1, "course_id": 1,
+                "class_id": None, "day": None, "period_start": 5, "period_end": 8,
+            },
+            {
+                "type": "plan_day_bound", "hard": 1,
+                "class_id": 1, "course_id": 1, "value": 2,
+                "period_start": 1, "period_end": 4,
+            },
+        ],
+        seed=6,
+        max_backtracks=30000,
+    ),
+    PrimitiveCase(
+        id="isolated_no_adjacent",
+        status="active",
+        summary="禁相邻：同日不得连排",
+        plans=[_plan(1, 1, 1, 1, n=3)],
+        constraint_rows=[{
+            "type": "plan_isolated", "hard": 1,
+            "class_id": 1, "course_id": 1,
+        }],
+        seed=8,
+    ),
+    PrimitiveCase(
+        id="isolated_violate",
+        status="active",
+        summary="同日第1、2节相邻 → Isolated FAIL",
+        violate_placements=[
+            {"teacher_id": 1, "class_id": 1, "course_id": 1, "id": 1, "day": 1, "period": 1},
+            {"teacher_id": 1, "class_id": 1, "course_id": 1, "id": 1, "day": 1, "period": 2},
+        ],
+        violate_effects_factory=lambda: [ir.Isolated(1, 1)],
+    ),
 ]
 
 

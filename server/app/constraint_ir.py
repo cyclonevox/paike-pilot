@@ -65,9 +65,28 @@ class FixLesson:
 
 
 @dataclass(frozen=True)
-class CapTeacherDay:
-    teacher_id: int
-    max_per_day: int
+class Bound:
+    """基数：role 所指实体在 window 内、scope 中的节数夹在 [min_n, max_n]。"""
+    role: str  # teacher | class | course
+    entity_id: int
+    window: str  # day | week
+    min_n: int | None = None
+    max_n: int | None = None
+    scope: TeacherRelScope = field(default_factory=TeacherRelScope)
+
+    def counts_cell(self, les: dict, d: int, p: int) -> bool:
+        rid = les.get("teacher_id") if self.role == "teacher" else (
+            les.get("class_id") if self.role == "class" else les.get("course_id"))
+        if rid != self.entity_id:
+            return False
+        return self.scope.matches(les, d, p)
+
+
+@dataclass(frozen=True)
+class Isolated:
+    """禁相邻：该班该课同日不得占用连续节。"""
+    class_id: int
+    course_id: int
 
 
 @dataclass(frozen=True)
@@ -95,7 +114,7 @@ class Block:
 
 Effect = (
     ForbidTeacher | ForbidClass | ForbidCourse | FixLesson
-    | CapTeacherDay | SameSlot | MutexTeachers | Block
+    | Bound | SameSlot | MutexTeachers | Block | Isolated
 )
 
 

@@ -53,14 +53,6 @@ ACTIVE: tuple[PrimitiveEntry, ...] = (
         case_ids=("fix_lesson_ok", "fix_lesson_violate"),
     ),
     PrimitiveEntry(
-        id="cap_teacher_day",
-        status="active",
-        summary="老师每日上限（未来 Bound 特例）",
-        ir_class="CapTeacherDay",
-        pair="bound_min_max",
-        case_ids=("cap_teacher_day_ok", "cap_teacher_day_violate"),
-    ),
-    PrimitiveEntry(
         id="mutex_teachers",
         status="active",
         summary="老师互斥（RelScope）",
@@ -84,20 +76,19 @@ ACTIVE: tuple[PrimitiveEntry, ...] = (
         pair="isolated",
         case_ids=("block_size2_ok", "block_size2_violate"),
     ),
-)
-
-# ----- planned（考究结论，未实现）-----
-
-PLANNED: tuple[PrimitiveEntry, ...] = (
     PrimitiveEntry(
         id="bound",
-        status="planned",
-        summary="Bound(role,id,window,min?,max?,scope?) 基数区间",
+        status="active",
+        summary="Bound(role,id,window,min?,max?,scope?) 基数区间；teacher_max_per_day 为其特例",
         ir_class="Bound",
         pair="bound_min_max",
         case_ids=(
+            "cap_teacher_day_ok",
+            "cap_teacher_day_violate",
             "bound_max_only",
+            "bound_max_violate",
             "bound_min_only",
+            "bound_min_violate",
             "bound_both",
             "bound_course_role",
             "bound_with_scope",
@@ -105,13 +96,17 @@ PLANNED: tuple[PrimitiveEntry, ...] = (
     ),
     PrimitiveEntry(
         id="isolated",
-        status="planned",
-        summary="打散/禁相邻（INV-10 已废除，均匀仅为启发式）",
+        status="active",
+        summary="禁相邻：同班同课同日不得占用连续节",
         ir_class="Isolated",
         pair="block",
-        case_ids=("isolated_no_adjacent",),
+        case_ids=("isolated_no_adjacent", "isolated_violate"),
     ),
 )
+
+# ----- planned（考究结论，未实现）-----
+
+PLANNED: tuple[PrimitiveEntry, ...] = ()
 
 # ----- rejected -----
 

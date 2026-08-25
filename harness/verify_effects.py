@@ -94,16 +94,48 @@ def verify_effects(
                 rep.violations.append(
                     f"FixLesson: 班{fx.class_id}课{fx.course_id} "
                     f"周{fx.day}第{fx.period}节 应恰 1 节，实际 {len(hits)}")
-        elif isinstance(fx, ir.CapTeacherDay):
-            cnt: dict[int, int] = defaultdict(int)
-            for e in placements:
-                if e.get("teacher_id") == fx.teacher_id:
-                    cnt[int(e["day"])] += 1
-            for d, n in cnt.items():
-                if n > fx.max_per_day:
+        elif isinstance(fx, ir.Bound):
+            if fx.window == "week":
+                n = sum(
+                    1 for e in placements
+                    if fx.counts_cell(e, int(e["day"]), int(e["period"]))
+                )
+                if fx.max_n is not None and n > fx.max_n:
                     rep.violations.append(
-                        f"CapTeacherDay: 老师{fx.teacher_id} 周{d} 排了 {n} 节 "
-                        f"> max {fx.max_per_day}")
+                        f"Bound: {fx.role}{fx.entity_id} 周合计 {n} 节 > max {fx.max_n}")
+                if fx.min_n is not None and n < fx.min_n:
+                    rep.violations.append(
+                        f"Bound: {fx.role}{fx.entity_id} 周合计 {n} 节 < min {fx.min_n}")
+            else:
+                cnt: dict[int, int] = defaultdict(int)
+                for e in placements:
+                    if fx.counts_cell(e, int(e["day"]), int(e["period"])):
+                        cnt[int(e["day"])] += 1
+                if fx.scope.slots is None:
+                    day_list = range(1, days + 1)
+                else:
+                    day_list = sorted({d for d, _p in fx.scope.slots})
+                for d in day_list:
+                    n = cnt[d]
+                    if fx.max_n is not None and n > fx.max_n:
+                        rep.violations.append(
+                            f"Bound: {fx.role}{fx.entity_id} 周{d} 排了 {n} 节 "
+                            f"> max {fx.max_n}")
+                    if fx.min_n is not None and n < fx.min_n:
+                        rep.violations.append(
+                            f"Bound: {fx.role}{fx.entity_id} 周{d} 排了 {n} 节 "
+                            f"< min {fx.min_n}")
+        elif isinstance(fx, ir.Isolated):
+            by_day: dict[int, set[int]] = defaultdict(set)
+            for e in placements:
+                if e.get("class_id") == fx.class_id and e.get("course_id") == fx.course_id:
+                    by_day[int(e["day"])].add(int(e["period"]))
+            for d, ps in by_day.items():
+                for p in ps:
+                    if (p + 1) in ps:
+                        rep.violations.append(
+                            f"Isolated: 班{fx.class_id}课{fx.course_id} "
+                            f"周{d}第{p}与第{p + 1}节相邻")
         elif isinstance(fx, ir.MutexTeachers):
             scoped: dict[int, set] = defaultdict(set)
             for e in placements:
@@ -177,14 +209,38 @@ def self_test() -> bool:
         print("SELF-TEST FAIL: ForbidTeacher 合法应 PASS", file=sys.stderr)
         ok = False
 
-    # CapTeacherDay
-    cap = ir.CapTeacherDay(1, 1)
+    # Bound (原 CapTeacherDay)
+    cap = ir.Bound(role="teacher", entity_id=1, window="day", min_n=None, max_n=1)
     over = [
         {"teacher_id": 1, "class_id": 1, "course_id": 1, "id": 1, "day": 1, "period": 1},
         {"teacher_id": 1, "class_id": 1, "course_id": 1, "id": 1, "day": 1, "period": 2},
     ]
     if verify_effects(over, [cap], settings=settings).passed:
-        print("SELF-TEST FAIL: CapTeacherDay 应检出违反", file=sys.stderr)
+        print("SELF-TEST FAIL: Bound max 应检出违反", file=sys.stderr)
+        ok = False
+    under = [
+        {"teacher_id": 1, "class_id": 1, "course_id": 1, "id": 1, "day": 1, "period": 1},
+    ]
+    day_min = ir.Bound(role="course", entity_id=1, window="day", min_n=1, max_n=None,
+                       scope=ir.TeacherRelScope(class_ids=frozenset({1})))
+    if verify_effects(under, [day_min], settings=settings).passed:
+        print("SELF-TEST FAIL: Bound min 缺日应检出违反", file=sys.stderr)
+        ok = False
+
+    iso = ir.Isolated(1, 1)
+    adj = [
+        {"teacher_id": 1, "class_id": 1, "course_id": 1, "id": 1, "day": 1, "period": 1},
+        {"teacher_id": 1, "class_id": 1, "course_id": 1, "id": 1, "day": 1, "period": 2},
+    ]
+    if verify_effects(adj, [iso], settings=settings).passed:
+        print("SELF-TEST FAIL: Isolated 相邻应检出违反", file=sys.stderr)
+        ok = False
+    spread = [
+        {"teacher_id": 1, "class_id": 1, "course_id": 1, "id": 1, "day": 1, "period": 1},
+        {"teacher_id": 1, "class_id": 1, "course_id": 1, "id": 1, "day": 1, "period": 3},
+    ]
+    if not verify_effects(spread, [iso], settings=settings).passed:
+        print("SELF-TEST FAIL: Isolated 不相邻应 PASS", file=sys.stderr)
         ok = False
 
     # FixLesson

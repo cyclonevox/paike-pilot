@@ -39,7 +39,8 @@ def solve(plans: list[dict], constraints: list[dict], settings: dict,
     teacher_unavail: dict[int, set] = defaultdict(set)
     class_unavail: dict[int, set] = defaultdict(set)
     course_unavail: dict[tuple, set] = defaultdict(set)
-    teacher_cap: dict[int, int] = {}
+    bounds: list[ir.Bound] = []
+    isolateds: list[ir.Isolated] = []
     fixed_rules: dict[tuple, list] = defaultdict(list)
     same_groups: list[tuple[frozenset[int], ir.TeacherRelScope]] = []
     mutex_groups: list[tuple[frozenset[int], ir.TeacherRelScope]] = []
@@ -52,8 +53,10 @@ def solve(plans: list[dict], constraints: list[dict], settings: dict,
             class_unavail[e.class_id] |= set(e.slots)
         elif isinstance(e, ir.ForbidCourse):
             course_unavail[(e.course_id, e.class_id)] |= set(e.slots)
-        elif isinstance(e, ir.CapTeacherDay):
-            teacher_cap[e.teacher_id] = e.max_per_day
+        elif isinstance(e, ir.Bound):
+            bounds.append(e)
+        elif isinstance(e, ir.Isolated):
+            isolateds.append(e)
         elif isinstance(e, ir.FixLesson):
             fixed_rules[(e.class_id, e.course_id)].append((e.day, e.period))
         elif isinstance(e, ir.SameSlot):
@@ -73,6 +76,9 @@ def solve(plans: list[dict], constraints: list[dict], settings: dict,
     class_busy: dict[int, set] = defaultdict(set)
     teacher_day_cnt: dict[int, dict] = defaultdict(lambda: defaultdict(int))
     class_day_cnt: dict[int, dict] = defaultdict(lambda: defaultdict(int))
+    bound_day_cnt: list[dict] = [defaultdict(int) for _ in bounds]
+    bound_week_cnt: list[int] = [0] * len(bounds)
+    isolated_periods: dict[tuple[int, int, int], set] = defaultdict(set)
     same_busy: list[dict[int, set]] = [defaultdict(set) for _ in same_groups]
     mutex_busy: list[dict[int, set]] = [defaultdict(set) for _ in mutex_groups]
     same_quota: list[dict[int, int]] = []
@@ -122,9 +128,33 @@ def solve(plans: list[dict], constraints: list[dict], settings: dict,
         slots = _slots(d, p, dur)
         if not all(cell_ok(les, dd, pp) for dd, pp in slots):
             return False
-        cap = teacher_cap.get(les["teacher_id"])
-        if cap is not None and teacher_day_cnt[les["teacher_id"]][d] + dur > cap:
-            return False
+        for iso in isolateds:
+            if les["class_id"] != iso.class_id or les["course_id"] != iso.course_id:
+                continue
+            if dur >= 2:
+                return False
+            occ = isolated_periods[(iso.class_id, iso.course_id, d)]
+            for _dd, pp in slots:
+                if (pp - 1) in occ or (pp + 1) in occ:
+                    return False
+        for i, b in enumerate(bounds):
+            if b.max_n is None:
+                continue
+            add_day: dict[int, int] = defaultdict(int)
+            add_week = 0
+            for dd, pp in slots:
+                if not b.counts_cell(les, dd, pp):
+                    continue
+                if b.window == "day":
+                    add_day[dd] += 1
+                else:
+                    add_week += 1
+            if b.window == "day":
+                for dd, n in add_day.items():
+                    if bound_day_cnt[i][dd] + n > b.max_n:
+                        return False
+            elif bound_week_cnt[i] + add_week > b.max_n:
+                return False
         return True
 
     def _rel_touch(les: dict, d: int, p: int, *, add: bool) -> None:
@@ -146,10 +176,19 @@ def solve(plans: list[dict], constraints: list[dict], settings: dict,
 
     def occupy(les: dict, d: int, p: int) -> None:
         tid = les["teacher_id"]
-        for dd, pp in _slots(d, p, les["duration"]):
+        slots = _slots(d, p, les["duration"])
+        for dd, pp in slots:
             teacher_busy[tid].add((dd, pp))
             class_busy[les["class_id"]].add((dd, pp))
             _rel_touch(les, dd, pp, add=True)
+            isolated_periods[(les["class_id"], les["course_id"], dd)].add(pp)
+            for i, b in enumerate(bounds):
+                if not b.counts_cell(les, dd, pp):
+                    continue
+                if b.window == "day":
+                    bound_day_cnt[i][dd] += 1
+                else:
+                    bound_week_cnt[i] += 1
         teacher_day_cnt[tid][d] += les["duration"]
         class_day_cnt[les["class_id"]][d] += les["duration"]
         les["day"], les["period"] = d, p
@@ -157,10 +196,19 @@ def solve(plans: list[dict], constraints: list[dict], settings: dict,
     def vacate(les: dict) -> None:
         tid = les["teacher_id"]
         d, p = les["day"], les["period"]
-        for dd, pp in _slots(d, p, les["duration"]):
+        slots = _slots(d, p, les["duration"])
+        for dd, pp in slots:
             _rel_touch(les, dd, pp, add=False)
             teacher_busy[tid].discard((dd, pp))
             class_busy[les["class_id"]].discard((dd, pp))
+            isolated_periods[(les["class_id"], les["course_id"], dd)].discard(pp)
+            for i, b in enumerate(bounds):
+                if not b.counts_cell(les, dd, pp):
+                    continue
+                if b.window == "day":
+                    bound_day_cnt[i][dd] -= 1
+                else:
+                    bound_week_cnt[i] -= 1
         teacher_day_cnt[tid][d] -= les["duration"]
         class_day_cnt[les["class_id"]][d] -= les["duration"]
         les["day"] = les["period"] = None
@@ -170,6 +218,23 @@ def solve(plans: list[dict], constraints: list[dict], settings: dict,
             sets = [frozenset(same_busy[i][tid]) for tid in tids]
             if len(set(sets)) > 1:
                 return False
+        return True
+
+    def bounds_min_ok() -> bool:
+        for i, b in enumerate(bounds):
+            if b.min_n is None:
+                continue
+            if b.window == "week":
+                if bound_week_cnt[i] < b.min_n:
+                    return False
+                continue
+            if b.scope.slots is None:
+                day_list = range(1, days + 1)
+            else:
+                day_list = sorted({dd for dd, _pp in b.scope.slots})
+            for dd in day_list:
+                if bound_day_cnt[i][dd] < b.min_n:
+                    return False
         return True
 
     def _partner_class_key(act: dict, other: dict) -> tuple[int, int]:
@@ -262,6 +327,11 @@ def solve(plans: list[dict], constraints: list[dict], settings: dict,
                     others |= same_busy[i][oid]
             if (d, p) in others:
                 s += 8.0
+        for i, b in enumerate(bounds):
+            if b.min_n is None or b.window != "day":
+                continue
+            if b.counts_cell(act, d, p) and bound_day_cnt[i][d] < b.min_n:
+                s += 6.0
         s += rng.random() * 0.01
         return s
 
@@ -311,6 +381,11 @@ def solve(plans: list[dict], constraints: list[dict], settings: dict,
             b.clear()
         for sp in same_placed:
             sp.clear()
+        for m in bound_day_cnt:
+            m.clear()
+        for i in range(len(bound_week_cnt)):
+            bound_week_cnt[i] = 0
+        isolated_periods.clear()
 
     def _out_cells(activities: list[dict]) -> list[dict]:
         rows = []
@@ -329,7 +404,7 @@ def solve(plans: list[dict], constraints: list[dict], settings: dict,
 
     def search(remaining: list[dict]) -> bool:
         if not remaining:
-            return same_slot_ok()
+            return same_slot_ok() and bounds_min_ok()
         best_i, best_cands = -1, None
         for i, les in enumerate(remaining):
             cands = candidates(les, remaining)
@@ -405,6 +480,13 @@ def solve(plans: list[dict], constraints: list[dict], settings: dict,
                     continue
                 missing[les["id"]] += les["duration"]
                 vacate(les)
+
+    if not bounds_min_ok():
+        for les in todo:
+            if les.get("day") is None:
+                continue
+            missing[les["id"]] += les["duration"]
+            vacate(les)
 
     def _reason(plan: dict) -> str:
         probe = {**plan, "duration": 1, "day": None, "period": None}

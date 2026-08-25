@@ -273,7 +273,116 @@ def _v_teacher_max(conn: sqlite3.Connection, row: dict) -> None:
 def _c_teacher_max(row: dict, settings: dict) -> list[ir.Effect]:
     if not row.get("hard", 1):
         return []
-    return [ir.CapTeacherDay(int(row["teacher_id"]), int(row["value"]))]
+    return [ir.Bound(
+        role="teacher", entity_id=int(row["teacher_id"]), window="day",
+        min_n=None, max_n=int(row["value"]))]
+
+
+def _day_bound_min_max(row: dict) -> tuple[int | None, int | None]:
+    p = _payload(row)
+    mx = p.get("max")
+    mn = p.get("min")
+    if mn is None and row.get("min") is not None:
+        mn = row.get("min")
+    if mx is None and row.get("max") is not None:
+        mx = row.get("max")
+    if mx is None and row.get("value") is not None:
+        mx = row.get("value")
+    min_n = int(mn) if mn is not None else None
+    max_n = int(mx) if mx is not None else None
+    return min_n, max_n
+
+
+def _sibling_plan_constraints(
+    conn: sqlite3.Connection, class_id: int, course_id: int, *, exclude_id=None,
+) -> list[dict]:
+    sql = "SELECT * FROM constraints WHERE class_id = ? AND course_id = ?"
+    params: list = [class_id, course_id]
+    if exclude_id is not None:
+        sql += " AND id != ?"
+        params.append(exclude_id)
+    return db.rows(conn, sql, tuple(params))
+
+
+def _v_plan_day_bound(conn: sqlite3.Connection, row: dict) -> None:
+    s = db.get_settings(conn)
+    days = int(s["days_per_week"])
+    periods = int(s["periods_per_day"])
+    _need_entity(conn, "classes", row.get("class_id"), "班级", row["type"])
+    _need_entity(conn, "courses", row.get("course_id"), "课程", row["type"])
+    plan = db.row(
+        conn,
+        "SELECT weekly_count FROM plans WHERE class_id = ? AND course_id = ?",
+        (row["class_id"], row["course_id"]),
+    )
+    if not plan:
+        raise ValueError("该班级没有此课程的授课计划，无法限制每天节数")
+    min_n, max_n = _day_bound_min_max(row)
+    if min_n is None and max_n is None:
+        raise ValueError("plan_day_bound 须指定 min 或 max（value 视为 max）")
+    if min_n is not None and min_n < 1:
+        raise ValueError("min 至少为 1")
+    if max_n is not None and not (1 <= max_n <= periods):
+        raise ValueError(f"max 须在 1..{periods} 内")
+    if min_n is not None and max_n is not None and min_n > max_n:
+        raise ValueError("min 不能大于 max")
+    weekly = int(plan["weekly_count"])
+    if max_n is not None and max_n * days < weekly:
+        raise ValueError(
+            f"每天至多 {max_n} 节，一周最多 {max_n * days} 节，不足周课时 {weekly}")
+    if min_n is not None and min_n * days > weekly:
+        raise ValueError(
+            f"每天至少 {min_n} 节，一周最少 {min_n * days} 节，超过周课时 {weekly}")
+    if row.get("day") is not None and row.get("period_start") is None:
+        raise ValueError("指定 day 时须同时给出节次窗 period_start")
+    if row.get("period_start") is not None:
+        _scope_from_row(row, s)
+    for other in _sibling_plan_constraints(
+        conn, int(row["class_id"]), int(row["course_id"]), exclude_id=row.get("id"),
+    ):
+        if other["type"] == "plan_block" and other.get("hard", 1) and max_n is not None:
+            size = int(other.get("value") or 0)
+            if size > max_n:
+                raise ValueError(
+                    f"每天至多 {max_n} 节，与连堂长度 {size} 冲突")
+
+
+def _c_plan_day_bound(row: dict, settings: dict) -> list[ir.Effect]:
+    if not row.get("hard", 1):
+        return []
+    min_n, max_n = _day_bound_min_max(row)
+    base = _scope_from_row(row, settings)
+    scope = ir.TeacherRelScope(
+        plan_ids=base.plan_ids,
+        course_ids=base.course_ids,
+        class_ids=frozenset({int(row["class_id"])}),
+        slots=base.slots,
+    )
+    return [ir.Bound(
+        role="course", entity_id=int(row["course_id"]), window="day",
+        min_n=min_n, max_n=max_n, scope=scope)]
+
+
+def _v_plan_isolated(conn: sqlite3.Connection, row: dict) -> None:
+    _need_entity(conn, "classes", row.get("class_id"), "班级", row["type"])
+    _need_entity(conn, "courses", row.get("course_id"), "课程", row["type"])
+    if not db.row(
+        conn,
+        "SELECT id FROM plans WHERE class_id = ? AND course_id = ?",
+        (row["class_id"], row["course_id"]),
+    ):
+        raise ValueError("该班级没有此课程的授课计划，无法要求禁连排")
+    for other in _sibling_plan_constraints(
+        conn, int(row["class_id"]), int(row["course_id"]), exclude_id=row.get("id"),
+    ):
+        if other["type"] == "plan_block" and other.get("hard", 1):
+            raise ValueError("连堂与禁相邻不能用于同一门课")
+
+
+def _c_plan_isolated(row: dict, settings: dict) -> list[ir.Effect]:
+    if not row.get("hard", 1):
+        return []
+    return [ir.Isolated(int(row["class_id"]), int(row["course_id"]))]
 
 
 def _v_plan_block(conn: sqlite3.Connection, row: dict) -> None:
@@ -303,6 +412,17 @@ def _v_plan_block(conn: sqlite3.Connection, row: dict) -> None:
     if plan and k * int(size) > int(plan["weekly_count"]):
         raise ValueError(
             f"连堂需要 {k}×{size} 节，超过该课周课时 {plan['weekly_count']}")
+    for other in _sibling_plan_constraints(
+        conn, int(row["class_id"]), int(row["course_id"]), exclude_id=row.get("id"),
+    ):
+        if not other.get("hard", 1):
+            continue
+        if other["type"] == "plan_isolated":
+            raise ValueError("连堂与禁相邻不能用于同一门课")
+        if other["type"] == "plan_day_bound":
+            _mn, mx = _day_bound_min_max(other)
+            if mx is not None and int(size) > mx:
+                raise ValueError(f"连堂长度 {size} 超过每天上限 {mx}")
 
 
 def _c_plan_block(row: dict, settings: dict) -> list[ir.Effect]:
@@ -401,6 +521,29 @@ TYPES: dict[str, ConstraintType] = {
         validate=_v_plan_block, compile=_c_plan_block,
         inv_ids=("INV-15",),
     ),
+    "plan_day_bound": ConstraintType(
+        type="plan_day_bound", label="某课每天至少/至多 N 节",
+        fields=("class_id", "course_id", "value", "payload.min", "payload.max",
+                "day", "period_start", "period_end"),
+        llm_fragment=(
+            '每天节数：{"type":"plan_day_bound","class":"班级名","course":"课程名",'
+            '"max":1,"min":1,"note":"原文"}'
+            '（max=每天至多，min=每天至少；也可用 value 表示 max；'
+            '可选 day+节次窗，如只限制上午）'
+        ),
+        validate=_v_plan_day_bound, compile=_c_plan_day_bound,
+        inv_ids=("INV-16",),
+    ),
+    "plan_isolated": ConstraintType(
+        type="plan_isolated", label="禁相邻（不要连排）",
+        fields=("class_id", "course_id"),
+        llm_fragment=(
+            '禁连排：{"type":"plan_isolated","class":"班级名","course":"课程名","note":"原文"}'
+            '（同日相邻节不能是这门课；与连堂互斥；每天至多一节请用 plan_day_bound max=1）'
+        ),
+        validate=_v_plan_isolated, compile=_c_plan_isolated,
+        inv_ids=("INV-17",),
+    ),
 }
 
 
@@ -438,6 +581,48 @@ def llm_type_fragments() -> str:
     for i, t in enumerate(all_types(), 1):
         lines.append(f"{i}. {t.label}（{t.type}）\n   {t.llm_fragment}")
     return "\n".join(lines)
+
+
+def llm_orchestration_guide() -> str:
+    """LLM 选型/编排口径。Skill 与 docs/LLM.md 必须原样嵌入，禁止另写一份。"""
+    return """\
+### 调用什么、何时调用
+- 排课条件 → `constraints`（后端会变成 upsert_constraint 草案）。
+- 缺老师/班级/课程/授课计划 → `actions` 用 upsert_*；名单里已有的实体禁止再「新建」一份同名。
+- `plan_fixed` / `plan_block` / `plan_day_bound` / `plan_isolated` 都要求该班已有该课的授课计划；没有就先 `upsert_plan`，或追问周课时与任课老师。
+- **同一轮不要**既写新约束又 `run_schedule`：草案须人确认锁定后才会进入求解；未锁定就排课等于忽略刚说的规则。
+- 仅当用户明确说「开始排课 / 出课表 / 重排」且规则已是既有锁定条件时，才在 `actions` 里加 `run_schedule`。
+- 读名单/课表：`list_entities` / `list_constraints` / `get_schedule` / `list_runs`。删改用对应 delete_* / upsert_*。
+- 禁止编造未列出的 type 或工具名。教室、走班、软偏好权重本期没有积木 → `understood=false`。
+
+### 每天几节 ≠ 连不连排（必须拆开）
+- 「每天几节 / 每天都有 / 每天至多 N 节」是**基数** → `plan_day_bound`（min / max；value 也可表示 max）。
+- 「不要连着上 / 不要连排」是**形状** → `plan_isolated`（只禁**同日相邻节**；同一天隔开排仍合法）。
+- 「两连堂 / 实验课连上」→ `plan_block`。
+- `plan_isolated` **不是**「每天至多一节」。每天至多一节用 `plan_day_bound` max=1。
+- 同一班同一课：**不能同时**要 `plan_block` 和 `plan_isolated`（连堂本身相邻）。应追问保留连堂还是禁连排。
+- 既要连堂又要每天至多 N 节：N 必须 ≥ 连堂长度 value；否则追问。
+- 老师每天最多 N 节 → `teacher_max_per_day`（人），不是 `plan_day_bound`（班+课）。
+
+### 中学口语 → 积木
+- 教研 / 某老师周五下午不排 / 行政会 → `teacher_unavailable`。
+- 班会、秋游、班级活动占课 → `class_unavailable`。
+- 体育不排前三节、某课不排上午、语文周五下午留空 → `course_unavailable`（禁的是**课程时段**，不要写成老师不可用）。
+- 升旗、班会钉死在某节 → `plan_fixed`。
+- 语数英每天一节 → `plan_day_bound` min=1 且 max=1（还须周课时 = 上课天数，对不上就追问）。
+- 语数英每天都要有 → `plan_day_bound` 只写 min=1（须周课时 ≥ 上课天数）。
+- 副科每天至多一节 → `plan_day_bound` max=1。
+- 上午同科至多 2 节 → `plan_day_bound` max=2，并带上午节次窗（`period_start`/`period_end`，以用户消息「排课设置」为准）。指定某一天时必须同时给节次窗。
+- 主科「尽量」上午：未说死就追问要不要硬性禁止下午；硬性禁止 → `course_unavailable` 禁下午，不要发明软偏好类型。
+- 合班排练占用格子必须一样 → `teachers_same_slot`；两人不能同时上课（操场/机房轮流）→ `teachers_mutex`。可加 courses / 节次窗作 scope；全省略 = 整周全部课。
+- 「大概一周的一成」→ 用天数×每天节数估 N，`upsert_plan` 的 weekly_count=N，不要发明百分比约束。
+
+### 写之前先过可行性，过不了就 questions
+- `plan_day_bound`：min×上课天数 ≤ 该班该课周课时；max×上课天数 ≥ 周课时。
+- `plan_block`：min_blocks×value ≤ 周课时（已有 plan_fixed 还要再扣）。
+- 课程短名多年级 → 必须写名单里的「年级·课程名」。
+- 指代不清（「那个老师」「下午别排」却无星期）→ `understood=false`，constraints 留空。
+- 一句话多个意图就拆成多条 constraints / actions，不要揉成一个对象。"""
 
 
 def ui_schema() -> list[dict[str, Any]]:

@@ -37,6 +37,8 @@
 | INV-13 | 无违反 locked 的 teachers_mutex：在约束 **scope 内** 组内任意两人不同格（连堂每一格都计）；scope 空=整周全部课 | FAIL |
 | INV-14 | 无违反 locked 的 teachers_same_slot：在约束 **scope 内** 组内占用格集合相等；scope 空=整周全部课；同堂周课时按 scope 内 plan 合计须一致 | FAIL |
 | INV-15 | 每条 locked 的 plan_block：该班该课至少 min_blocks 次、每次连续 value 格 | FAIL |
+| INV-16 | 每条 locked 的 plan_day_bound：scope 内按日统计节数，满足 payload min/max（value 视为 max）；可选节次窗 | FAIL |
+| INV-17 | 每条 locked 的 plan_isolated：该班该课同日不得占用相邻节 | FAIL |
 
 软约束（hard=0）不列入 FAIL，但 `verify` 输出违反数作为 WARN 供观察。
 
@@ -73,6 +75,8 @@
 - 同 seed 两次求解结果完全一致（确定性）。
 - weekly_count > 可排格数 → 超出部分进 unplaced，INV-4 成立。
 - plan_block：至少 K 次连续 size 格；`K×size` 超过剩余周课时 → 422 / BlockInfeasibleError，不降级。
+- plan_day_bound：某班某课每天至少/至多 N 节（语数英每天一节 / 副科每天至多一节）；节次窗可选（如仅上午）。
+- plan_isolated：某班某课同日禁相邻（主科不要连排）；与 plan_block 互斥。
 - 互斥对连堂的每一格生效；同堂无解（可用时段无交集）不得留下占用不一致的 current。
 - 落库门禁：伪造违反 INV/Effect 的 placements 不得切换 current。
 
@@ -87,8 +91,9 @@
 
 ### L3 LLM 解析测试（server/tests/test_llm.py，全部 mock transport）
 - prompt（Skill，由 catalog 生成）中包含实体清单与 settings。
-- Skill 正文与 `constraint_catalog.llm_type_fragments` 无漂移。
-- 合法 JSON 草案 → 正确映射出 teacher_id/class_id/course_id 与节次区间；同堂/互斥映射 `payload.teacher_ids`；连堂映射 `plan_block` / `min_blocks`。
+- Skill 正文与 `constraint_catalog.llm_type_fragments`、
+  `llm_orchestration_guide` 无漂移；`docs/LLM.md` 与 `build_llm_doc()` 一致。
+- 合法 JSON 草案 → 正确映射出 teacher_id/class_id/course_id 与节次区间；同堂/互斥映射 `payload.teacher_ids`；连堂映射 `plan_block` / `min_blocks`；每天节数映射 `plan_day_bound`；禁连排映射 `plan_isolated`。
 - "下午" 依据 morning_periods 映射为正确节次区间（由 LLM 输出，测试断言后端不二次篡改）。
 - 实体名无法匹配 → understood=false 且 questions 非空，constraints 为空。
 - LLM 返回非 JSON / HTTP 错误 / 超时 → 接口 502/503 + `{"detail": ...}`，不抛栈。

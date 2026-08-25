@@ -172,6 +172,70 @@ def test_mutex_counts_every_block_cell():
     assert len(busy1) == 2
 
 
+def test_plan_day_bound_max_one_per_day():
+    cons = [{
+        "type": "plan_day_bound", "hard": 1,
+        "class_id": 1, "course_id": 1, "value": 1,
+    }]
+    r = scheduler.solve([_plan(1, n=4)], cons, SETTINGS, seed=2)
+    assert r["unplaced"] == []
+    from collections import Counter
+    per_day = Counter(e["day"] for e in r["placements"])
+    assert all(n <= 1 for n in per_day.values())
+    assert len(per_day) == 4
+
+
+def test_plan_day_bound_min_every_day():
+    cons = [{
+        "type": "plan_day_bound", "hard": 1,
+        "class_id": 1, "course_id": 1, "payload": {"min": 1},
+    }]
+    r = scheduler.solve([_plan(1, n=5)], cons, SETTINGS, seed=2, max_backtracks=30000)
+    assert r["unplaced"] == []
+    days = {e["day"] for e in r["placements"]}
+    assert days == {1, 2, 3, 4, 5}
+
+
+def test_plan_day_bound_morning_window():
+    cons = [
+        {"type": "course_unavailable", "hard": 1, "course_id": 1,
+         "class_id": None, "day": None, "period_start": 5, "period_end": 8},
+        {"type": "plan_day_bound", "hard": 1, "class_id": 1, "course_id": 1,
+         "value": 2, "period_start": 1, "period_end": 4},
+    ]
+    r = scheduler.solve([_plan(1, n=6)], cons, SETTINGS, seed=6, max_backtracks=30000)
+    assert r["unplaced"] == []
+    from collections import Counter
+    per_day = Counter(e["day"] for e in r["placements"])
+    assert all(n <= 2 for n in per_day.values())
+    assert all(e["period"] <= 4 for e in r["placements"])
+
+
+def test_plan_isolated_no_adjacent():
+    cons = [{"type": "plan_isolated", "hard": 1, "class_id": 1, "course_id": 1}]
+    r = scheduler.solve([_plan(1, n=3)], cons, SETTINGS, seed=8)
+    assert r["unplaced"] == []
+    from collections import defaultdict
+    by_day = defaultdict(set)
+    for e in r["placements"]:
+        by_day[e["day"]].add(e["period"])
+    for ps in by_day.values():
+        for p in ps:
+            assert (p + 1) not in ps
+
+
+def test_isolated_adjacent_fixed_raises():
+    cons = [
+        {"type": "plan_isolated", "hard": 1, "class_id": 1, "course_id": 1},
+        {"type": "plan_fixed", "hard": 1, "class_id": 1, "course_id": 1,
+         "day": 1, "period_start": 1, "period_end": 1},
+        {"type": "plan_fixed", "hard": 1, "class_id": 1, "course_id": 1,
+         "day": 1, "period_start": 2, "period_end": 2},
+    ]
+    with pytest.raises(scheduler.FixedConflictError):
+        scheduler.solve([_plan(1, n=2)], cons, SETTINGS)
+
+
 def test_same_slot_disjoint_availability_unplaced_not_illegal():
     """甲只能第 1 节、乙只能第 2 节：同堂无解，不得产出占用不一致。"""
     plans = [_plan(1, cid=1, course=1, tid=1, n=1), _plan(2, cid=2, course=2, tid=2, n=1)]

@@ -2,7 +2,7 @@
 
 > 设计权威：改闭包先改本文，再改 `harness/primitives_registry.py`，最后才动
 > `constraint_ir` / `scheduler` / catalog / INV。
-> 不照搬 XHSTT / FET，但必须显式对照。
+> 不照搬 XHSTT / FET，但必须显式对照。面向**中国普通中学行政班**（非走班、非教室资源）。
 
 ---
 
@@ -16,28 +16,28 @@
 
 ---
 
-## 2. 对照表
+## 2. 对照表（含中学口语）
 
-| XHSTT（约） | FET 口语（约） | 现网业务 type / Effect | 拟议 |
+| XHSTT（约） | 中学教务口语 | 现网 type / Effect | 拟议 |
 |---|---|---|---|
-| AvoidUnavailableTimes | Not available | `*_unavailable` → Forbid* | **keep**（已角色对称） |
-| AvoidClashes | — | 引擎 INV-1/2（无独立 Effect） | **keep 内建**（不另造 Clash Effect） |
-| AssignTime | Activity preferred/locked time | `plan_fixed` → FixLesson | **keep** |
-| PreferTimes | Preferred times | 无（软） | **defer**（软偏好体系整包后做） |
-| LinkEvents | Two activities same time / teachers | `teachers_same_slot` → SameSlot | **keep**；scope 已有；算法按同等 duration 活动锁步 |
-| （无直接「永不撞」老师对） | Teachers not overlapping | `teachers_mutex` → MutexTeachers | **keep**；与 SameSlot 成对；连堂按格占用 |
-| LimitBusyTimes (min–max) | Max days / hours | `teacher_max_per_day` → CapTeacherDay（仅 max、仅 teacher、无 scope） | **merge → Bound**（planned） |
-| SpreadEvents / Split 相关 | Min days between / not consecutive | 原 INV-10「一天一节」**已废除**（均匀仅为启发式） | **Isolated**（planned）若产品需要硬散布 |
-| Event Duration > 1 | Double lessons | `plan_block` → Block | **keep active** |
-| LimitIdleTimes / ClusterBusyTimes | Gaps / max span | 无 | **defer** |
-| PreferResources / 教室 | Room constraints | 非目标（ARCHITECTURE 非目标） | **rejected** |
-| AssignResource / 走班 | Students set | 非目标 | **rejected** |
-| OrderEvents | Order | 无刚需 | **defer** |
-| LimitWorkload | Workload | 近似 Bound(week) | **defer** 或并入 Bound.window=week |
+| AvoidUnavailableTimes | 教研/行政不排、周五下午不排 | `*_unavailable` → Forbid* | **keep** |
+| AvoidClashes | 老师/班级不撞课 | 引擎 INV-1/2 | **keep 内建** |
+| AssignTime | 班会/升旗钉死 | `plan_fixed` → FixLesson | **keep** |
+| PreferTimes | 主科尽量上午、体美尽量下午 | 无（软） | **defer**；硬需求用 ForbidCourse 禁时段 |
+| LinkEvents | 合班排练同堂 | `teachers_same_slot` → SameSlot | **keep** |
+| Teachers not overlapping | 操场/机房老师别撞 | `teachers_mutex` → MutexTeachers | **keep**（教室本身 rejected） |
+| LimitBusyTimes | 老师每天最多 N 节；某课每天至多/至少 N 节 | `teacher_max_per_day` / `plan_day_bound` → **Bound** | **active** |
+| SpreadEvents | 语文不要连着上 | `plan_isolated` → **Isolated** | **active**（仅禁相邻） |
+| Event Duration > 1 | 体育/实验两连堂 | `plan_block` → Block | **keep** |
+| — | 语数英每天都有 / 每天一节 | Bound window=day 的 min/max | **active**（不是 Isolated） |
+| LimitIdleTimes | 老师别空堂太多 | 无 | **defer** |
+| 教室 / 走班 | 专用教室、新高考走班 | 非目标 | **rejected** |
+
+中学里「每天几节」是**基数**，「连不连排」是**形状**，不要合成一条原语。
 
 ---
 
-## 3. 目标闭包草案（按族）
+## 3. 闭包（按族）
 
 ### 3.1 域（Domain）— active
 
@@ -51,49 +51,51 @@
 | Effect | 算法挂钩 | RelScope |
 |---|---|---|
 | MutexTeachers | `can_place` + scoped busy（每格） | 必支持；空=全课表 |
-| SameSlot | 同等 duration 活动锁步同一起点；终态 occupancy 集合相等 | 必支持；空=全课表 |
+| SameSlot | 同等 duration 活动锁步同一起点 | 必支持；空=全课表 |
 
-成对：**Mutex ↔ SameSlot**（别撞车 ↔ 锁成同一套格）。
+成对：**Mutex ↔ SameSlot**。
 
-### 3.3 基数（Cardinality）
+### 3.3 基数（Cardinality）— active
 
-| 状态 | 形态 | 算法挂钩 |
+| Effect | 形态 | 算法挂钩 |
 |---|---|---|
-| **active** | `CapTeacherDay(teacher, max)` | 日计数上限 |
-| **planned** | `Bound(role, id, window, min?, max?, scope?)` | 按 window 聚合 scope 内节数，夹在 [min,max] |
+| **Bound** | `Bound(role, id, window, min?, max?, scope?)` | max：`can_place` 硬剪枝；min：搜索终态（`remaining=[]`）校验 |
 
 - `role` ∈ teacher | class | course  
-- `window` ∈ day | week（先 day）  
+- `window` ∈ day | week  
 - min/max 至少一端；同一原语两端，不拆 CapMax/CapMin  
-- 现网 CapTeacherDay = Bound(teacher, id, day, max=N) 的特例  
+- 现网 `teacher_max_per_day` = Bound(teacher, id, day, max=N)  
+- 现网 `plan_day_bound` = Bound(course, id, day, min?, max?, scope=该班 [+ 可选节次窗])  
 
-### 3.4 形状（Shape）
+**已决**：week 的 min 与 day 的 min 都不在搜索中途假装「已经不够」；max 一律剪枝。day 的 min 在完整指派上逐日检查（scope.slots 非空则只检查窗内出现的星期）。
 
-| 状态 | Effect | 算法挂钩 | 说明 |
-|---|---|---|---|
-| **active** | `Block(class_id, course_id, size, min_blocks)` | **变量形状**：一次占连续 size 格 | `plan_block`；INV-15 |
-| **planned** | `Isolated(scope?)` | `can_place` 禁相邻 / 日散布 | 与 Block 成对；不是默认硬规则 |
+`CapTeacherDay` **不再**作为独立 Effect（已并入 Bound）。
 
-`Block(1)` 不是 Isolated；Isolated = 禁止相邻或强制打散。
-`weekly_count` 是格配额。至少 K 次 size 连堂 → K 个 Block + 余数单节。
-`K×size` 超过剩余周课时（扣 Fix 后）→ 硬不可行，禁止改成单节凑数。
+### 3.4 形状（Shape）— active
+
+| Effect | 算法挂钩 | 说明 |
+|---|---|---|
+| Block | 变量形状：一次占连续 size 格 | `plan_block`；INV-15 |
+| Isolated | `can_place` 禁**同日相邻节** | `plan_isolated`；INV-17 |
+
+`Block(1)` 不是 Isolated。Isolated **只**表示禁相邻，不表示「每天至多 1」——后者用 Bound max=1。
+
+同一 (class, course) 不得同时 `plan_block` 与 `plan_isolated`（连堂自身相邻）。Bound max < Block.size 同样非法。
+
+`weekly_count` 是格配额。至少 K 次 size 连堂 → K 个 Block + 余数单节。`K×size` 超过剩余周课时 → 硬失败。
 
 ---
 
-## 4. 横切：RelScope
+## 4. RelScope
 
-字段（与现 `TeacherRelScope` 同构，日后可改名 `RelScope`）：
-
-- `plan_ids` / `course_ids` / `class_ids` / `slots`  
-- 某维 `None` = 不限制；全 `None` = 全量  
+字段（`TeacherRelScope`）：`plan_ids` / `course_ids` / `class_ids` / `slots`；某维 `None` = 不限制。
 
 | 族 | RelScope |
 |---|---|
-| Forbid / Fix | 自身已是槽位/钉格；不强制再套一层 |
-| Mutex / SameSlot | **默认支持**（active） |
-| Bound | **planned：默认支持** |
-| Block | **active**：身份是 (class, course)，不另套 RelScope |
-| Isolated | **planned：可选** |
+| Forbid / Fix | 自身已是槽位/钉格 |
+| Mutex / SameSlot | **默认支持** |
+| Bound | **默认支持**（`plan_day_bound` 用 class + 可选上午/下午窗） |
+| Block / Isolated | 身份是 (class, course)，不另套 RelScope |
 
 ---
 
@@ -101,39 +103,40 @@
 
 | 项 | 理由 |
 |---|---|
-| 教室 / 资源分配 | ARCHITECTURE §1.2 非目标 |
+| 教室 / 资源分配 | ARCHITECTURE 非目标；专用教室用老师 Mutex 近似 |
 | 走班 / 学生集合 | 非目标 |
-| PreferTimes 等软偏好打分体系 | 现有 soft 通路未产品化；defer |
-| LimitIdleTimes / 跨天跨度美学 | 非 MVP；defer |
-| 百分比课时 | LLM + `weekly_count`，不进 IR |
-| 第一方 UI | 本期产品是 API 工具 |
+| PreferTimes 软偏好 | 未产品化；硬「体育不排前三节」用 ForbidCourse |
+| LimitIdleTimes / 跨天跨度 | 非 MVP |
+| 百分比课时 | LLM + `weekly_count` |
+| Isolated.max_per_day | 与 Bound 重复，不做 |
 
 ---
 
-## 6. 成对原则小结
+## 6. 成对原则
 
 | 对 | 类型 |
 |---|---|
-| Mutex ↔ SameSlot | 真互补（active） |
-| Bound.min ↔ Bound.max | 同一原语两端（planned） |
-| Block ↔ Isolated | 真互补（Block active / Isolated planned） |
-| Forbid ↔ Fix | 半对（禁域 vs 钉格） |
+| Mutex ↔ SameSlot | 真互补 |
+| Bound.min ↔ Bound.max | 同一原语两端 |
+| Block ↔ Isolated | 真互补（连堂 ↔ 禁相邻） |
+| Forbid ↔ Fix | 半对 |
 
 ---
 
-## 7. 待确认（开放问题）
+## 7. 开放问题
 
-1. Bound.window=week 与「至少 N 节」在搜索中是硬剪枝还是仅终态校验？  
-2. Isolated 若落地：是「禁相邻」还是「每天至多 1」还是两者都要可配？  
-3. **已决**：Block 与 weekly_count — `K×size` 不得超过剩余配额；余数单节；超出硬失败。  
-4. RelScope 是否升到 Forbid 可选「只禁某 plan」？（当前靠 ForbidCourse+class）  
-5. SameSlot 是否扩展到「事件组」非老师（XHSTT LinkEvents 更广）？本期倾向 **否**。不同 duration 的活动不能锁步，该活动进 unplaced。
+1. **已决**：Bound min 终态校验；max 硬剪枝。  
+2. **已决**：Isolated = 禁相邻；每天至多/至少 N 节走 Bound。  
+3. **已决**：Block 与 weekly_count — 见 §3.4。  
+4. RelScope 升到 Forbid「只禁某 plan」？当前靠 ForbidCourse+class。  
+5. SameSlot 扩到非老师事件组？本期否。
 
 ---
 
-## 8. 与 harness 的关系
+## 8. 与 harness / LLM 的关系
 
-- `harness/primitives_registry.py`：本文的机器可读摘要（active / planned / rejected）。  
-- `harness/verify_effects.py`：只对 **active** Effect 做独立校验（禁 import scheduler）。  
-- planned 金标可 xfail/skip，**不得**对未实现 Effect 假 PASS。  
+- `harness/primitives_registry.py`：本文的机器可读摘要。  
+- `harness/verify_effects.py`：只对 **active** Effect 独立校验（禁 import scheduler）。  
 - 改闭包：先改本文 → 改 registry → 实现 IR/校验/算法/INV。
+- LLM 选型（「每天几节」vs「不要连排」等）不得另写一套：见
+  [`docs/LLM.md`](LLM.md) / `constraint_catalog.llm_orchestration_guide`。

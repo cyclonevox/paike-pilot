@@ -112,11 +112,18 @@ def test_skill_matches_catalog():
     assert "teachers_same_slot" in text
     assert "teachers_mutex" in text
     assert "plan_block" in text
+    assert "plan_day_bound" in text
+    assert "plan_isolated" in text
     assert constraint_catalog.llm_type_fragments() in text
+    assert constraint_catalog.llm_orchestration_guide() in text
+    assert "编排口径" in text
     assert "禁止" in text and "timetable" in text
     assert "组合示例" in text
     assert "类推" in text
     assert "一成" in text  # 百分比靠拼 weekly_count，非机械规则表
+    doc = (ROOT / "docs" / "LLM.md").read_text(encoding="utf-8")
+    assert llm_skills.build_llm_doc() == doc
+    assert constraint_catalog.llm_orchestration_guide() in doc
 
 
 def test_llm_maps_same_slot_teachers():
@@ -174,6 +181,61 @@ def test_llm_maps_plan_block():
     assert c["payload"]["min_blocks"] == 1
 
 
+def test_llm_maps_plan_day_bound():
+    reply = {
+        "understood": True,
+        "summary": "一班语文每天一节",
+        "constraints": [{
+            "type": "plan_day_bound",
+            "class": "三年级1班",
+            "course": "三年级·语文",
+            "min": 1,
+            "max": 1,
+            "note": "每天一节",
+        }],
+        "questions": [],
+    }
+    ctx = {
+        "teachers": [],
+        "classes": [{"id": 1, "name": "三年级1班"}],
+        "courses": [{"id": 2, "name": "语文", "grade": "三年级", "label": "三年级·语文"}],
+        "settings": SETTINGS,
+    }
+    draft = llm.parse_constraints(
+        "每天一节", ctx, transport=lambda m: json.dumps(reply, ensure_ascii=False))
+    assert draft["understood"]
+    c = draft["constraints"][0]
+    assert c["type"] == "plan_day_bound"
+    assert c["class_id"] == 1 and c["course_id"] == 2
+    assert c["payload"]["min"] == 1 and c["payload"]["max"] == 1
+
+
+def test_llm_maps_plan_isolated():
+    reply = {
+        "understood": True,
+        "summary": "一班语文不要连排",
+        "constraints": [{
+            "type": "plan_isolated",
+            "class": "三年级1班",
+            "course": "三年级·语文",
+            "note": "不要连着上",
+        }],
+        "questions": [],
+    }
+    ctx = {
+        "teachers": [],
+        "classes": [{"id": 1, "name": "三年级1班"}],
+        "courses": [{"id": 2, "name": "语文", "grade": "三年级", "label": "三年级·语文"}],
+        "settings": SETTINGS,
+    }
+    draft = llm.parse_constraints(
+        "不要连排", ctx, transport=lambda m: json.dumps(reply, ensure_ascii=False))
+    assert draft["understood"]
+    c = draft["constraints"][0]
+    assert c["type"] == "plan_isolated"
+    assert c["class_id"] == 1 and c["course_id"] == 2
+
+
 def test_tools_plan_draft_then_commit(client, seeded):
     # 取两位老师
     teachers = client.get("/api/teachers").json()
@@ -208,6 +270,8 @@ def test_catalog_endpoint(client):
     types = {x["type"] for x in r.json()}
     assert "teachers_same_slot" in types and "course_unavailable" in types
     assert "plan_block" in types
+    assert "plan_day_bound" in types
+    assert "plan_isolated" in types
 
 
 def test_known_tools():

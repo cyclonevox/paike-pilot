@@ -29,6 +29,7 @@ CONSTRAINT_TYPES = {
     "teacher_unavailable", "class_unavailable", "plan_fixed",
     "teacher_max_per_day", "course_unavailable",
     "teachers_same_slot", "teachers_mutex", "plan_block",
+    "plan_day_bound", "plan_isolated",
 }
 
 
@@ -288,6 +289,55 @@ def verify(conn: sqlite3.Connection) -> Report:
             rep.violations.append(
                 f"INV-15 连堂不足: {cname}·{kname} 需要 {k} 次连续{size}节，实际 {found}")
 
+    # ---- INV-16：plan_day_bound 每天 min/max（可选节次窗）----
+    for c in constraints:
+        if c["type"] != "plan_day_bound" or not c["hard"]:
+            continue
+        p = _payload_dict(c)
+        mx, mn = p.get("max"), p.get("min")
+        if mx is None and c["value"] is not None:
+            mx = c["value"]
+        min_n = int(mn) if mn is not None else None
+        max_n = int(mx) if mx is not None else None
+        slots = _scope_slots(c, days)
+        per_day: Counter = Counter()
+        for e in tt:
+            if e["class_id"] != c["class_id"] or e["course_id"] != c["course_id"]:
+                continue
+            if slots is not None and (e["day"], e["period"]) not in slots:
+                continue
+            per_day[e["day"]] += 1
+        if slots is None:
+            day_list = range(1, days + 1)
+        else:
+            day_list = sorted({d for d, _p in slots})
+        cname = names["class"].get(c["class_id"], c["class_id"])
+        kname = names["course"].get(c["course_id"], c["course_id"])
+        for d in day_list:
+            n = per_day[d]
+            if max_n is not None and n > max_n:
+                rep.violations.append(
+                    f"INV-16 超每日上限: {cname}·{kname} 周{d} 排 {n} 节 > {max_n}")
+            if min_n is not None and n < min_n:
+                rep.violations.append(
+                    f"INV-16 不足每日下限: {cname}·{kname} 周{d} 排 {n} 节 < {min_n}")
+
+    # ---- INV-17：plan_isolated 同日禁相邻节 ----
+    for c in constraints:
+        if c["type"] != "plan_isolated" or not c["hard"]:
+            continue
+        by_day: dict[int, set[int]] = defaultdict(set)
+        for e in tt:
+            if e["class_id"] == c["class_id"] and e["course_id"] == c["course_id"]:
+                by_day[e["day"]].add(e["period"])
+        cname = names["class"].get(c["class_id"], c["class_id"])
+        kname = names["course"].get(c["course_id"], c["course_id"])
+        for d, ps in by_day.items():
+            for p in ps:
+                if (p + 1) in ps:
+                    rep.violations.append(
+                        f"INV-17 相邻连排: {cname}·{kname} 周{d}第{p}与第{p + 1}节")
+
     # ---- INV-11：班级与课程年级一致（双方 grade 均非空时）----
     def _grades_mismatch(class_id, course_id) -> str | None:
         cl = class_rows.get(class_id)
@@ -452,6 +502,53 @@ def self_test() -> bool:
         conn.close()
         if rep3.passed or not any("INV-15" in v for v in rep3.violations):
             print(f"SELF-TEST FAIL: 不相邻两节应报 INV-15，实际: {rep3}", file=sys.stderr)
+            ok = False
+
+        def _tiny(conn):
+            conn.executescript(
+                (PROJECT_ROOT / "server" / "app" / "db.py")
+                .read_text(encoding="utf-8")
+                .split('SCHEMA = """')[1].split('"""')[0])
+            conn.executemany("INSERT INTO settings(key, value) VALUES (?, ?)",
+                             [("days_per_week", "5"), ("periods_per_day", "8")])
+            conn.execute("INSERT INTO teachers(id, name) VALUES (1, '甲')")
+            conn.execute("INSERT INTO classes(id, name, grade) VALUES (1, '一班', '一年级')")
+            conn.execute("INSERT INTO courses(id, name, grade) VALUES (1, '数学', '一年级')")
+            conn.execute("INSERT INTO plans(id, class_id, course_id, teacher_id, weekly_count)"
+                         " VALUES (1, 1, 1, 1, 2)")
+
+        # INV-16：每天至多 1 节，同日排了 2 节
+        inv16 = Path(td) / "inv16.db"
+        conn = sqlite3.connect(inv16)
+        _tiny(conn)
+        conn.execute(
+            "INSERT INTO constraints(type, class_id, course_id, value, hard, locked)"
+            " VALUES ('plan_day_bound', 1, 1, 1, 1, 1)")
+        conn.execute(
+            "INSERT INTO timetable(run_id, class_id, course_id, teacher_id, plan_id, day, period)"
+            " VALUES ('t', 1, 1, 1, 1, 1, 1), ('t', 1, 1, 1, 1, 1, 2)")
+        conn.commit()
+        rep16 = verify(conn)
+        conn.close()
+        if rep16.passed or not any("INV-16" in v for v in rep16.violations):
+            print(f"SELF-TEST FAIL: 同日两节应报 INV-16，实际: {rep16}", file=sys.stderr)
+            ok = False
+
+        # INV-17：禁相邻但排了第1、2节
+        inv17 = Path(td) / "inv17.db"
+        conn = sqlite3.connect(inv17)
+        _tiny(conn)
+        conn.execute(
+            "INSERT INTO constraints(type, class_id, course_id, hard, locked)"
+            " VALUES ('plan_isolated', 1, 1, 1, 1)")
+        conn.execute(
+            "INSERT INTO timetable(run_id, class_id, course_id, teacher_id, plan_id, day, period)"
+            " VALUES ('t', 1, 1, 1, 1, 1, 1), ('t', 1, 1, 1, 1, 1, 2)")
+        conn.commit()
+        rep17 = verify(conn)
+        conn.close()
+        if rep17.passed or not any("INV-17" in v for v in rep17.violations):
+            print(f"SELF-TEST FAIL: 相邻两节应报 INV-17，实际: {rep17}", file=sys.stderr)
             ok = False
     print("SELF-TEST " + ("PASS" if ok else "FAIL"))
     return ok

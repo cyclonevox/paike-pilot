@@ -10,6 +10,7 @@ LLM（DeepSeek）只把自然语言翻译成结构化约束 / 工具草案，**�
 1. `docs/ARCHITECTURE.md` — 架构与数据模型的唯一权威来源
 2. `docs/ACCEPTANCE.md` — 验收标准、不变量清单、测试规则
 3. `docs/PRIMITIVES.md` — IR 原语闭包考究（改 Effect 先改此文）
+4. `docs/LLM.md` — LLM 选型/调用口径（与运行时 Skill 同源；改口径先改 catalog 函数）
 
 ## 铁律（违反即返工）
 1. **改完必跑验收**：`harness/run_acceptance.sh`，全绿才算完成。
@@ -30,7 +31,9 @@ LLM（DeepSeek）只把自然语言翻译成结构化约束 / 工具草案，**�
 6. **测试不依赖真实 API Key**：LLM 测试 mock transport；live 测试打 `@pytest.mark.live`。
 7. **工具链不外溢**：python 依赖只装在项目 `server/.venv/` 内，不安装到系统目录。
 8. **文档同步**：改数据模型/API/约束类型 → 同 commit 更新 ARCHITECTURE.md；
-   改原语闭包 → 同 commit 更新 PRIMITIVES.md。
+   改原语闭包 → 同 commit 更新 PRIMITIVES.md；
+   改 LLM 选型/调用规则 → 改 `constraint_catalog.llm_orchestration_guide` 并
+   `write_skill_file()`（刷新 Skill 与 `docs/LLM.md`）。
 
 ## 常用命令
 ```bash

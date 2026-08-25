@@ -51,17 +51,14 @@ def test_active_violate_effects_only(case):
     assert not rep.passed, f"{case.id} 应 FAIL，实际 PASS"
 
 
-@pytest.mark.parametrize(
-    "case",
-    primitive_cases.cases_by_status("planned"),
-    ids=lambda c: c.id,
-)
-def test_planned_cases_are_registered(case):
+def test_planned_registry_and_cases_align():
     """planned 金标必须在 registry；本阶段不执行求解。"""
-    assert case.id in {
-        cid for e in primitives_registry.PLANNED for cid in e.case_ids
-    }, case.id
-    pytest.skip(f"planned: {case.planned_note or case.summary}")
+    planned_case_ids = {cid for e in primitives_registry.PLANNED for cid in e.case_ids}
+    for case in primitive_cases.cases_by_status("planned"):
+        assert case.id in planned_case_ids, case.id
+    for cid in planned_case_ids:
+        c = primitive_cases.case_by_id(cid)
+        assert c is not None and c.status == "planned", cid
 
 
 def test_registry_case_ids_exist():
@@ -95,6 +92,9 @@ def test_meta_compile_only_active_types():
         {"type": "teachers_same_slot", "hard": 1, "payload": {"teacher_ids": [1, 2]}},
         {"type": "plan_block", "hard": 1, "class_id": 1, "course_id": 1,
          "value": 2, "payload": {"min_blocks": 1}},
+        {"type": "plan_day_bound", "hard": 1, "class_id": 1, "course_id": 1,
+         "value": 1},
+        {"type": "plan_isolated", "hard": 1, "class_id": 1, "course_id": 1},
     ]
     active = primitives_registry.active_ir_class_names()
     for row in samples:

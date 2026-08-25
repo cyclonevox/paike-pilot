@@ -265,6 +265,8 @@ def _normalize(raw: dict, context: dict) -> dict:
             "teachers_same_slot": [],
             "teachers_mutex": [],
             "plan_block": ["class_id", "course_id", "value"],
+            "plan_day_bound": ["class_id", "course_id"],
+            "plan_isolated": ["class_id", "course_id"],
         }
         for f in need_map.get(item["type"], []):
             if item[f] is None:
@@ -279,6 +281,22 @@ def _normalize(raw: dict, context: dict) -> dict:
                 mb = c["payload"].get("min_blocks")
             payload["min_blocks"] = int(mb) if mb is not None else 1
             item["payload"] = payload
+        if item["type"] == "plan_day_bound":
+            payload = dict(item.get("payload") or {})
+            src = c.get("payload") if isinstance(c.get("payload"), dict) else {}
+            for key in ("min", "max"):
+                raw_v = c.get(key)
+                if raw_v is None:
+                    raw_v = src.get(key)
+                if raw_v is not None:
+                    try:
+                        payload[key] = int(raw_v)
+                    except (TypeError, ValueError):
+                        problems.append(f"第{i}条：{key} 不是数字")
+            item["payload"] = payload
+            if payload.get("min") is None and payload.get("max") is None \
+                    and item.get("value") is None:
+                problems.append(f"第{i}条：plan_day_bound 须指定 min 或 max（或 value）")
 
         if problems:
             out["questions"].extend(problems)

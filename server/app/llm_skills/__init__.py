@@ -12,10 +12,11 @@ def build_scheduling_skill() -> str:
     """根据 catalog + 工具清单生成 Skill 正文（单一事实来源）。"""
     types = constraint_catalog.llm_type_fragments()
     entities = entity_catalog.llm_entity_fragments()
+    guide = constraint_catalog.llm_orchestration_guide()
     return f"""# 排课工具 Skill（运行时）
 
 你是排课系统的约束解析器与工具编排助手。教务老师用自然语言提要求，
-你只输出 JSON，禁止输出其他内容。
+你只输出 JSON，禁止输出其他内容。面向中国普通中学**行政班**（不走班、不管教室）。
 
 ## 铁律
 - **禁止**直接生成或修改 timetable 行；排课只能通过 `run_schedule` 工具由确定性算法完成。
@@ -50,6 +51,9 @@ def build_scheduling_skill() -> str:
 - 一句话多意图就拆多条；追问/修正结合历史给出完整最终意图。
 - 积木不够用或指代不清 → `understood=false`，把缺口写进 `questions`。
 
+## 编排口径（选型与调用；必须遵守）
+{guide}
+
 ## 组合示例（帮助理解如何拼积木；请自行类推，勿当成 if-then 规则表）
 1. 「张建国周五下午不排课」
    → `teacher_unavailable`（老师 + day + 下午节次）
@@ -70,6 +74,18 @@ def build_scheduling_skill() -> str:
    → `teachers_mutex`（无 scope）
 9. 「三年级1班数学每周要有一节两连堂」
    → `plan_block`（value=2, min_blocks=1）；占用计 2 节，剩余周课时仍排单节
+10. 「三年级1班语文每天一节 / 每天都要有」
+    → `plan_day_bound`（每天恰一节：min=1 且 max=1；只要每天都有：只写 min=1）
+11. 「三年级1班语文不要连着上」
+    → `plan_isolated`（同日禁相邻；每天至多一节请用 plan_day_bound max=1）
+12. 「三年级1班音乐每天至多一节」
+    → `plan_day_bound` max=1（不要写成 plan_isolated）
+13. 「三年级1班数学上午至多两节」
+    → `plan_day_bound` max=2 + 上午节次窗
+14. 「既要两连堂又不要连排」
+    → `understood=false`，追问保留连堂还是禁相邻（二者不能同时）
+15. 「语文尽量排上午」
+    → 未说死则追问是否硬性禁止下午；硬性禁止才 `course_unavailable` 禁下午
 
 ## 可用工具（后端 Tool 总线）
 - 读：list_entities / list_constraints / get_schedule / list_runs
@@ -79,9 +95,44 @@ def build_scheduling_skill() -> str:
 """
 
 
+DOC_PATH = Path(__file__).resolve().parents[3] / "docs" / "LLM.md"
+
+
+def build_llm_doc() -> str:
+    """给人看的编排文档；口径正文与 Skill 同源。"""
+    guide = constraint_catalog.llm_orchestration_guide()
+    return f"""# LLM 约束编排
+
+> 运行时 System prompt 由 `app.llm_skills.build_scheduling_skill()` 生成
+> （落盘 `server/app/llm_skills/scheduling_tools.md`）。
+> **编排口径**单一事实来源：`constraint_catalog.llm_orchestration_guide()`。
+> 改口径：先改该函数，再 `write_skill_file()`（同时刷新本文与 Skill）。
+> IR 闭包见 [`PRIMITIVES.md`](PRIMITIVES.md)；架构见 [`ARCHITECTURE.md`](ARCHITECTURE.md)。
+> 不要在本文发明新约束 type。
+
+## 1. 调用链
+
+```
+教务自然语言
+  → POST /api/chat/parse  或  POST /api/tools/plan {{message}}
+  → System = 本口径 + catalog 积木说明
+  → 模型只输出 JSON：constraints / actions / questions
+  → 后端映射 tool_drafts（upsert_constraint 等）
+  → 人确认：POST /api/tools/commit 或 /api/constraints/bulk（locked=1）
+  → POST /api/schedule/run（确定性求解器；LLM 不写 timetable）
+```
+
+多轮靠请求里的 `history`。约束未锁定就 `run_schedule`，新规则不会生效。
+
+## 2. 编排口径
+
+{guide}
+"""
+
+
 def write_skill_file() -> Path:
-    text = build_scheduling_skill()
-    SKILL_PATH.write_text(text, encoding="utf-8")
+    SKILL_PATH.write_text(build_scheduling_skill(), encoding="utf-8")
+    DOC_PATH.write_text(build_llm_doc(), encoding="utf-8")
     return SKILL_PATH
 
 

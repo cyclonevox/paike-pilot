@@ -42,14 +42,15 @@ CREATE TABLE IF NOT EXISTS constraints (
   type TEXT NOT NULL CHECK (type IN
     ('teacher_unavailable', 'class_unavailable', 'plan_fixed',
      'teacher_max_per_day', 'course_unavailable',
-     'teachers_same_slot', 'teachers_mutex', 'plan_block')),
+     'teachers_same_slot', 'teachers_mutex', 'plan_block',
+     'plan_day_bound', 'plan_isolated')),
   teacher_id INTEGER REFERENCES teachers(id) ON DELETE CASCADE,
   class_id  INTEGER REFERENCES classes(id)  ON DELETE CASCADE,
   course_id INTEGER REFERENCES courses(id)  ON DELETE CASCADE,
   day INTEGER,           -- 1..days_per_week；NULL 表示每天
   period_start INTEGER,  -- 起始节次（含）
   period_end INTEGER,    -- 结束节次（含）
-  value INTEGER,         -- teacher_max_per_day 的数值
+  value INTEGER,         -- teacher_max_per_day / plan_day_bound 的 max 等
   payload TEXT,          -- JSON：同堂/互斥的 teacher_ids 等
   hard INTEGER NOT NULL DEFAULT 1,   -- 1 硬约束 / 0 软约束（软约束仅参与打分）
   locked INTEGER NOT NULL DEFAULT 0, -- 对话确认后置 1，排课时生效
@@ -124,6 +125,7 @@ def init_db(db_path: Path | None = None) -> None:
         _migrate_constraints_course_unavailable(conn)
         _migrate_constraints_ir_types(conn)
         _migrate_constraints_plan_block(conn)
+        _migrate_constraints_bound_isolated(conn)
         _migrate_schedule_runs(conn)
         for k, v in DEFAULT_SETTINGS.items():
             conn.execute(
@@ -319,6 +321,56 @@ def _migrate_constraints_plan_block(conn: sqlite3.Connection) -> None:
             ('teacher_unavailable', 'class_unavailable', 'plan_fixed',
              'teacher_max_per_day', 'course_unavailable',
              'teachers_same_slot', 'teachers_mutex', 'plan_block')),
+          teacher_id INTEGER REFERENCES teachers(id) ON DELETE CASCADE,
+          class_id  INTEGER REFERENCES classes(id)  ON DELETE CASCADE,
+          course_id INTEGER REFERENCES courses(id)  ON DELETE CASCADE,
+          day INTEGER,
+          period_start INTEGER,
+          period_end INTEGER,
+          value INTEGER,
+          payload TEXT,
+          hard INTEGER NOT NULL DEFAULT 1,
+          locked INTEGER NOT NULL DEFAULT 0,
+          note TEXT,
+          source TEXT NOT NULL DEFAULT 'manual',
+          created_at TEXT DEFAULT (datetime('now', 'localtime'))
+        )
+    """)
+    base = (
+        "id, type, teacher_id, class_id, course_id, day, period_start, period_end, "
+        "value, hard, locked, note, source, created_at"
+    )
+    if "payload" in cols_old:
+        conn.execute(
+            f"INSERT INTO constraints_new ({base}, payload) "
+            f"SELECT {base}, payload FROM constraints"
+        )
+    else:
+        conn.execute(
+            f"INSERT INTO constraints_new ({base}) SELECT {base} FROM constraints"
+        )
+    conn.execute("DROP TABLE constraints")
+    conn.execute("ALTER TABLE constraints_new RENAME TO constraints")
+    conn.execute("PRAGMA foreign_keys = ON")
+
+
+def _migrate_constraints_bound_isolated(conn: sqlite3.Connection) -> None:
+    """扩展 constraints.type：plan_day_bound / plan_isolated。"""
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='constraints'"
+    ).fetchone()
+    if not row or not row[0] or "plan_day_bound" in row[0]:
+        return
+    cols_old = _table_columns(conn, "constraints")
+    conn.execute("PRAGMA foreign_keys = OFF")
+    conn.execute("""
+        CREATE TABLE constraints_new (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          type TEXT NOT NULL CHECK (type IN
+            ('teacher_unavailable', 'class_unavailable', 'plan_fixed',
+             'teacher_max_per_day', 'course_unavailable',
+             'teachers_same_slot', 'teachers_mutex', 'plan_block',
+             'plan_day_bound', 'plan_isolated')),
           teacher_id INTEGER REFERENCES teachers(id) ON DELETE CASCADE,
           class_id  INTEGER REFERENCES classes(id)  ON DELETE CASCADE,
           course_id INTEGER REFERENCES courses(id)  ON DELETE CASCADE,

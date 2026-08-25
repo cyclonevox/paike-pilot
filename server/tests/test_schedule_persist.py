@@ -114,6 +114,62 @@ def test_plan_block_after_fixed_overflow_is_422(client):
     assert client.get("/api/schedule/runs").json() == []
 
 
+def test_plan_isolated_conflicts_with_block(client):
+    t = client.post("/api/teachers", json={"name": "甲"}).json()
+    cl = client.post("/api/classes", json={"name": "一班", "grade": "一年级"}).json()
+    co = client.post("/api/courses", json={"name": "数学", "grade": "一年级"}).json()
+    assert client.post("/api/plans", json={
+        "class_id": cl["id"], "course_id": co["id"],
+        "teacher_id": t["id"], "weekly_count": 4,
+    }).status_code == 201
+    blk = client.post("/api/constraints", json={
+        "type": "plan_block", "class_id": cl["id"], "course_id": co["id"],
+        "value": 2, "payload": {"min_blocks": 1}, "locked": True,
+    })
+    assert blk.status_code == 201, blk.text
+    iso = client.post("/api/constraints", json={
+        "type": "plan_isolated", "class_id": cl["id"], "course_id": co["id"],
+        "locked": True,
+    })
+    assert iso.status_code == 400, iso.text
+    assert "连堂" in iso.json()["detail"] or "禁相邻" in iso.json()["detail"]
+
+
+def test_plan_day_bound_rejects_max_lt_block(client):
+    t = client.post("/api/teachers", json={"name": "甲"}).json()
+    cl = client.post("/api/classes", json={"name": "一班", "grade": "一年级"}).json()
+    co = client.post("/api/courses", json={"name": "数学", "grade": "一年级"}).json()
+    assert client.post("/api/plans", json={
+        "class_id": cl["id"], "course_id": co["id"],
+        "teacher_id": t["id"], "weekly_count": 4,
+    }).status_code == 201
+    assert client.post("/api/constraints", json={
+        "type": "plan_block", "class_id": cl["id"], "course_id": co["id"],
+        "value": 2, "payload": {"min_blocks": 1}, "locked": True,
+    }).status_code == 201
+    bound = client.post("/api/constraints", json={
+        "type": "plan_day_bound", "class_id": cl["id"], "course_id": co["id"],
+        "value": 1, "locked": True,
+    })
+    assert bound.status_code == 400, bound.text
+
+
+def test_plan_day_bound_rejects_min_over_weekly(client):
+    t = client.post("/api/teachers", json={"name": "甲"}).json()
+    cl = client.post("/api/classes", json={"name": "一班", "grade": "一年级"}).json()
+    co = client.post("/api/courses", json={"name": "数学", "grade": "一年级"}).json()
+    assert client.post("/api/plans", json={
+        "class_id": cl["id"], "course_id": co["id"],
+        "teacher_id": t["id"], "weekly_count": 4,
+    }).status_code == 201
+    bound = client.post("/api/constraints", json={
+        "type": "plan_day_bound", "class_id": cl["id"], "course_id": co["id"],
+        "payload": {"min": 1}, "locked": True,
+    })
+    assert bound.status_code == 400, bound.text
+    assert "周课时" in bound.json()["detail"]
+
+
 def test_same_slot_unsat_persists_legal_partial(client):
     a = client.post("/api/teachers", json={"name": "甲"}).json()
     b = client.post("/api/teachers", json={"name": "乙"}).json()

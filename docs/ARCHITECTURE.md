@@ -105,6 +105,8 @@ LLM 解析结果是**草案（draft）**。调用方确认后才写入 `constrai
 | teachers_same_slot | 同堂：scope 内占用格集合相等 | payload.teacher_ids（≥2）+ 可选 scope；scope 内周课时合计须相同 |
 | teachers_mutex | 互斥：scope 内任意两人不得同格 | payload.teacher_ids（≥2）+ 可选 scope |
 | plan_block | 连堂：至少 K 次、每次连续 value 格 | class_id, course_id, value(=size), payload.min_blocks（默认 1） |
+| plan_day_bound | 某班某课每天至少/至多 N 节 | class_id, course_id, value 或 payload.max 为上限；payload.min 为下限；可选 day+节次窗 |
+| plan_isolated | 某班某课同日禁相邻节 | class_id, course_id |
 
 公共字段：`day` NULL 表示"每天"；`payload` JSON（同堂/互斥/连堂次数等）；
 `hard` 1=硬约束（不可违反）/0=软约束（只参与打分）；
@@ -123,8 +125,7 @@ INV-14 仍检查 scope 内占用格集合相等。无解时活动进 unplaced，
 
 **原语闭包**：设计权威见 [`docs/PRIMITIVES.md`](PRIMITIVES.md)；机器登记
 `harness/primitives_registry.py`；独立校验 `harness/verify_effects.py`（禁 import scheduler）。
-新 Effect 须先改 PRIMITIVES + registry + 金标，再实现算法。Bound / Isolated 为 planned。
-`Block` 已 active（`plan_block`）。
+新 Effect 须先改 PRIMITIVES + registry + 金标，再实现算法。`Bound` / `Isolated` / `Block` 已 active。`teacher_max_per_day` compile 为 Bound。
 
 ### 3.3 timetable / unplaced / schedule_runs（课表版本）
 `timetable: id, run_id, class_id, course_id, teacher_id, plan_id, day, period`。
@@ -162,7 +163,9 @@ POST /api/constraints/bulk 或 /api/tools/commit → locked=1
 求解 → persist_if_verified（effect + INV）→ 仅双绿标 current
 ```
 
-多轮追问靠请求里的 `history`；清空对话不删已锁定约束。
+LLM 如何把教务口语拆成积木、何时追问、何时禁止 `run_schedule`：见
+[`docs/LLM.md`](LLM.md)（口径函数 `constraint_catalog.llm_orchestration_guide`，
+与运行时 Skill 同源）。多轮追问靠请求里的 `history`；清空对话不删已锁定约束。
 
 ### 4.2 排课引擎流程（scheduler.solve）
 1. **装载**：settings、plans、locked=1 的 constraints。
@@ -189,7 +192,8 @@ GET /api/export/timetable.xlsx → openpyxl：每班一张 sheet + 教师总表 
 
 主数据字段登记在 `entity_catalog`；列表列与课表轴登记在 `view_catalog`
 （`GET /api/meta/views`），供日后 UI 与 LLM Skill 同源。
-运行时 LLM System = `llm_skills`（catalog 生成积木说明 + 组合示例；禁止直接写 timetable）。
+运行时 LLM System = `llm_skills`（catalog 生成积木说明 + **编排口径** + 组合示例；禁止直接写 timetable）。
+选型/调用规则见 [`docs/LLM.md`](LLM.md)。
 
 ---
 
@@ -265,7 +269,7 @@ Key 只存后端；`/api/health` 只报告 provider 与模型名，不返回 Key
 
 ```
 paike-pilot/
-├── docs/ARCHITECTURE.md, ACCEPTANCE.md, PRIMITIVES.md, DEPLOY.md
+├── docs/ARCHITECTURE.md, ACCEPTANCE.md, PRIMITIVES.md, LLM.md, DEPLOY.md
 ├── AGENTS.md                     # 给 AI 代理的开发守则
 ├── harness/                      # 防走偏设施（见 ACCEPTANCE.md）
 │   ├── fixtures.py
@@ -287,4 +291,4 @@ paike-pilot/
 - 调课协商：在 schedule_runs 之上增加 change_request / 局部改格审批。
 - 教室维度：constraints 增加 room 类型，搜索空间加一维。
 - 软约束权重化：constraints.hard=0 + weight，打分函数插件化。
-- Isolated（打散/禁相邻）原语，若产品需要硬散布。
+- Isolated（打散/禁相邻）已实现：`plan_isolated`。软偏好 PreferTimes、教室、走班仍非目标。
