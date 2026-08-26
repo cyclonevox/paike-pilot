@@ -567,6 +567,23 @@ def set_settings(conn: sqlite3.Connection, data: dict) -> dict:
     return get_settings(conn)
 
 
+def wipe_master_data(conn: sqlite3.Connection, *, reset_settings: bool = False) -> None:
+    """清空老师/班级/课程/计划，以及约束与课表历史。
+
+    ``teachers_same_slot`` 等只把 id 写在 payload 里，FK CASCADE 清不掉，必须显式删约束。
+    """
+    conn.execute("DELETE FROM constraints")
+    conn.execute("DELETE FROM timetable")
+    conn.execute("DELETE FROM unplaced")
+    conn.execute("DELETE FROM schedule_runs")
+    conn.execute("DELETE FROM plans")
+    conn.execute("DELETE FROM teachers")
+    conn.execute("DELETE FROM classes")
+    conn.execute("DELETE FROM courses")
+    if reset_settings:
+        set_settings(conn, dict(DEFAULT_SETTINGS))
+
+
 def enrich_course(c: dict) -> dict:
     """给课程字典补 label 字段。"""
     out = dict(c)

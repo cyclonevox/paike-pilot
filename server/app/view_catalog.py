@@ -20,7 +20,9 @@ ENTITY_LIST_VIEWS: dict[str, dict[str, Any]] = {
         "label": "老师",
         "columns": [
             {"key": "name", "label": "姓名"},
-            {"key": "subject", "label": "备注"},
+            {"key": "subject", "label": "备注学科"},
+            {"key": "max_periods_per_day", "label": "日上课上限"},
+            {"key": "note", "label": "备注"},
         ],
     },
     "class": {

@@ -4,7 +4,7 @@ import sqlite3
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
-from .. import db
+from .. import db, entity_catalog
 from ..deps import get_db
 
 router = APIRouter(prefix="/api", tags=["meta"])
@@ -36,6 +36,9 @@ class PlanIn(BaseModel):
     weekly_count: int = Field(gt=0)
 
 
+_KIND = {"teachers": "teacher", "classes": "class", "courses": "course"}
+
+
 def _make_routes(entity: str, model):
     """生成一组标准 CRUD 路由（list/create/update/delete）。"""
 
@@ -48,16 +51,26 @@ def _make_routes(entity: str, model):
             return db.teachers_with_teaching(conn)
         return items
 
+    @router.get(f"/{entity}/{{item_id}}", name=f"get_{entity}")
+    def get_item(item_id: int, conn: sqlite3.Connection = Depends(get_db)):
+        item = db.row(conn, f"SELECT * FROM {entity} WHERE id = ?", (item_id,))
+        if not item:
+            raise HTTPException(404, "记录不存在")
+        if entity == "courses":
+            return db.enrich_course(item)
+        if entity == "teachers":
+            for t in db.teachers_with_teaching(conn):
+                if t["id"] == item_id:
+                    return t
+        return item
+
     @router.post(f"/{entity}", status_code=201, name=f"create_{entity}")
     def create_item(payload: model, conn: sqlite3.Connection = Depends(get_db)):
-        data = payload.model_dump()
-        if entity == "courses":
-            data["grade"] = (data.get("grade") or "").strip()
-            data["name"] = (data.get("name") or "").strip()
-            if not data["grade"]:
-                raise HTTPException(400, "课程必须填写年级")
-            if not data["name"]:
-                raise HTTPException(400, "课程名不能为空")
+        try:
+            data = entity_catalog.prepare_row(_KIND[entity], payload.model_dump())
+            entity_catalog.validate_entity(conn, _KIND[entity], data)
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from e
         try:
             item = db.insert(conn, entity, data)
         except sqlite3.IntegrityError as e:
@@ -66,12 +79,11 @@ def _make_routes(entity: str, model):
 
     @router.put(f"/{entity}/{{item_id}}", name=f"update_{entity}")
     def update_item(item_id: int, payload: model, conn: sqlite3.Connection = Depends(get_db)):
-        data = payload.model_dump()
-        if entity == "courses":
-            data["grade"] = (data.get("grade") or "").strip()
-            data["name"] = (data.get("name") or "").strip()
-            if not data["grade"]:
-                raise HTTPException(400, "课程必须填写年级")
+        try:
+            data = entity_catalog.prepare_row(_KIND[entity], payload.model_dump())
+            entity_catalog.validate_entity(conn, _KIND[entity], data)
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from e
         try:
             item = db.update(conn, entity, item_id, data)
         except sqlite3.IntegrityError as e:
@@ -129,6 +141,14 @@ def _check_grade_match(conn: sqlite3.Connection, p: PlanIn) -> None:
 @router.get("/plans")
 def list_plans(conn: sqlite3.Connection = Depends(get_db)):
     return db.rows(conn, PLAN_SELECT)
+
+
+@router.get("/plans/{plan_id}")
+def get_plan(plan_id: int, conn: sqlite3.Connection = Depends(get_db)):
+    item = db.row(conn, PLAN_SELECT.replace("ORDER BY p.id", "WHERE p.id = ?"), (plan_id,))
+    if not item:
+        raise HTTPException(404, "记录不存在")
+    return item
 
 
 @router.post("/plans", status_code=201)
@@ -213,3 +233,16 @@ def view_schema():
     """列表列 + 课表轴（表示层与工具同源）。"""
     from .. import view_catalog
     return view_catalog.ui_schema()
+
+
+class ResetIn(BaseModel):
+    confirm: bool = False
+
+
+@router.post("/meta/reset")
+def reset_master(payload: ResetIn, conn: sqlite3.Connection = Depends(get_db)):
+    """清空老师/班级/课程/计划（级联课表）以及约束；settings 恢复默认。"""
+    if not payload.confirm:
+        raise HTTPException(400, "清空主数据需要 confirm=true")
+    db.wipe_master_data(conn, reset_settings=True)
+    return {"ok": True}

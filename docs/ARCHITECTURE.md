@@ -11,7 +11,8 @@
 
 ### 1.1 目标（本期）
 - 教务处老师单人使用，小规模学校（~20 个班、~50 位老师、每班每周 ≤40 课时）。
-- 基础数据管理：老师、班级、课程、授课计划（某班某课程每周 N 节、由谁教）。
+- 基础数据管理：老师、班级、课程、授课计划（某班某课程每周 N 节、由谁教）；
+  Excel 模板导入 / 主数据导出（可回得）/ 一键清空。
 - 对话式约束：用自然语言声明要求（"张老师周五下午不排课"），大模型解析成结构化约束，**人确认后锁定**。
 - 自动排课：约束求解算法保证硬约束零违反；排不下的课时必须明确报告，不得静默丢弃。
 - 课表查询（按班级/按老师）与导出 Excel。
@@ -42,13 +43,15 @@
 │   ├─ schedule.py    触发排课 / 查询课表     │
 │   ├─ chat.py        自然语言 → 约束草案     │
 │   ├─ tools.py       工具总线 plan/commit    │
-│   └─ export.py      导出 xlsx             │
+│   ├─ export.py      课表 / 主数据 xlsx      │
+│   └─ import_xlsx.py 主数据 Excel 导入       │
 │                                          │
 │  核心模块                                 │
 │   ├─ scheduler.py   活动型排课引擎          │
 │   ├─ schedule_persist.py  落库双校验门禁    │
 │   ├─ llm.py         DeepSeek 约束解析      │
-│   ├─ exporter.py    Excel 生成（openpyxl） │
+│   ├─ exporter.py    课表 Excel（openpyxl）  │
+│   ├─ master_xlsx.py 主数据模板/导出/导入    │
 │   └─ db.py          SQLite 访问层          │
 └───────┬──────────────────────┬───────────┘
         │                      │ HTTPS
@@ -171,7 +174,8 @@ LLM 如何把教务口语拆成积木、何时追问、何时禁止 `run_schedul
 与运行时 Skill 同源）。多轮追问靠请求里的 `history`；清空对话不删已锁定约束。
 
 ### 4.2 排课引擎流程（scheduler.solve）
-1. **装载**：settings、plans、locked=1 的 constraints。
+1. **装载**：settings、plans、locked=1 的 constraints（只读 SQLite）。
+   主数据由 **REST CRUD** 或 **Excel 导入** 写入同一张表；求解器不读 xlsx。
 2. **Compile**：`constraint_catalog.compile_constraints` → IR effects。
 3. **活动展开**：FixLesson 预占单节；`Block` 切出 duration=size 的连堂活动；余数单节。
    `K×size` 超过剩余周课时 → `BlockInfeasibleError`（API 422，不落库）。
@@ -184,7 +188,21 @@ LLM 如何把教务口语拆成积木、何时追问、何时禁止 `run_schedul
 
 ### 4.3 导出流程
 GET /api/export/timetable.xlsx → openpyxl：每班一张 sheet + 教师总表 +
-未排课时 sheet（若有）。
+未排课时 sheet（若有）。**课表 xlsx 只作出品，不得回灌求解器。**
+
+GET /api/export/master.xlsx → 与模板同构的主数据工作簿（设置/教师/班级/课程/授课计划），可再导入。
+GET /api/export/master-template.xlsx → 空模板 +「说明」sheet。
+
+### 4.3b 主数据导入与清空
+POST /api/import/master.xlsx（multipart 文件）：
+`dry_run` 默认 true（只校验、不写库）；`mode` 默认 `replace`。
+- `replace`：事务内清空老师/班级/课程/计划，并显式删光约束、课表、unplaced、schedule_runs，再插入。
+- `merge`：按自然键 upsert；Excel 未出现的旧行与约束保留。
+任一单元格失败则整单不写，返回行级 `errors`。缺「教师名册/班级/课程/授课计划」四张表 → 400，提示下载模板。
+自然键：班级 `name`；课程 `(name, grade)`；计划 `(班级, 课程)`；老师默认 `name`，同名须用 `note` 区分。
+
+POST /api/meta/reset `{confirm: true}`：清空四类主数据 + 约束 + 课表历史，settings 恢复默认。缺 confirm → 400。
+不把 import/reset 登记为 LLM 工具。
 
 ### 4.4 工具总线
 统一形状：`{name, args} → {ok, draft|result, error}`。写操作默认 **draft**，
@@ -239,8 +257,9 @@ Key 只存后端；`/api/health` 只报告 provider 与模型名，不返回 Key
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET/POST | /teachers, /classes, /courses | 列表 / 新建 |
-| PUT/DELETE | /teachers/{id} 等 | 修改 / 删除 |
-| GET/POST/DELETE | /plans, /plans/{id} | 授课计划 |
+| GET/PUT/DELETE | /teachers/{id} 等 | 单条读取 / 修改 / 删除 |
+| GET/POST | /plans | 授课计划列表 / 新建 |
+| GET/PUT/DELETE | /plans/{id} | 单条读取 / 修改 / 删除 |
 | GET/POST | /constraints | 列表（含草案）/ 新建 |
 | GET | /constraints/catalog | 约束类型 schema（与 LLM 同源） |
 | POST | /constraints/bulk | 批量确认（chat 草案落库） |
@@ -257,10 +276,16 @@ Key 只存后端；`/api/health` 只报告 provider 与模型名，不返回 Key
 | GET | /schedule/runs | 课表历史版本列表 |
 | POST | /schedule/revert | 切换 current 课表版本（不改约束） |
 | GET | /schedule?class_id=\|teacher_id= | 查询 **current** 课表 |
-| GET | /export/timetable.xlsx | 导出 Excel |
+| GET | /export/timetable.xlsx | 导出课表 Excel（不出品主数据） |
+| GET | /export/master.xlsx | 导出主数据 Excel（可回导） |
+| GET | /export/master-template.xlsx | 主数据空模板 + 说明 |
+| POST | /import/master.xlsx | 导入主数据；`dry_run` 默认 true；`mode=replace\|merge` |
+| POST | /meta/reset | 清空主数据+约束+课表历史；body `{confirm: true}` |
 
 错误约定：4xx 返回 `{"detail": "人类可读的中文错误"}`；实体名消歧失败不算错误，
 走 `questions` 字段正常返回。
+`POST /import/master.xlsx` 校验失败例外：HTTP 400 且 body 为
+`{ok:false, errors:[{sheet, row, message}], ...}`（行级），不是 `detail` 字符串。
 
 ---
 
@@ -279,14 +304,15 @@ paike-pilot/
 ├── AGENTS.md                     # 给 AI 代理的开发守则
 ├── harness/                      # 防走偏设施（见 ACCEPTANCE.md）
 │   ├── fixtures.py
+│   ├── master_io.py                  # Excel 灌库（测试）
 │   ├── realistic_school.py / realistic_scenarios.py  # 初中开学排课 e2e
 │   ├── weird_scenarios.py
 │   ├── verify_timetable.py
 │   ├── verify_effects.py
 │   └── run_acceptance.sh
 ├── server/
-│   ├── app/{config,db,scheduler,schedule_persist,llm,exporter,main}.py
-│   ├── app/routers/{meta,constraints,schedule,chat,export,tools}.py
+│   ├── app/{config,db,scheduler,schedule_persist,llm,exporter,master_xlsx,main}.py
+│   ├── app/routers/{meta,constraints,schedule,chat,export,import_xlsx,tools}.py
 │   ├── tests/
 │   ├── requirements.txt, .env.example, run.py
 └── docker/server/                # API 镜像（含 harness）

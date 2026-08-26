@@ -36,6 +36,9 @@ LLM（DeepSeek）只把自然语言翻译成结构化约束 / 工具草案，**�
    改原语闭包 → 同 commit 更新 PRIMITIVES.md；
    改 LLM 选型/调用规则 → 改 `constraint_catalog.llm_orchestration_guide` 并
    `write_skill_file()`（刷新 Skill 与 `docs/LLM.md`）。
+9. **新流程接到排课**：每增加一条使用路径（CRUD / Excel 导入 / 合并 / 清空后再灌等），
+   必须有从该路径走到 `POST /schedule/run` + `verify_timetable` 的测试
+  （需要课表出品时再加导出）。不得只测中间层。改完跑全量验收。
 
 ## 常用命令
 ```bash

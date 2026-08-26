@@ -37,8 +37,8 @@ ALLOWED_TYPES = frozenset(constraint_catalog.type_names())
 
 @pytest.fixture()
 def junior_high(client):
-    """种子体育周课时偏低；百分比轮再改成一成。"""
-    return school.seed_via_api(client)
+    """种子体育周课时偏低；百分比轮再改成一成。整校名册走 Excel 导入。"""
+    return school.seed_via_xlsx(client)
 
 
 def _load_current_tt(client) -> tuple[list[dict], list[dict]]:
@@ -201,7 +201,7 @@ def test_realistic_gold_is_fat_scoped_and_not_pe_mutex():
 
 def test_realistic_school_gold_constraints_schedule(client):
     """不经 LLM：配额已按一成落成数字，金标约束组合可全排。"""
-    ids = school.seed_via_api(client, sport_weekly=school.pe_weekly())
+    ids = school.seed_via_xlsx(client, sport_weekly=school.pe_weekly())
     payload = [school.to_constraint_in(c, ids) for c in real.all_gold_constraints()]
     r = client.post("/api/constraints/bulk", json=payload)
     assert r.status_code == 201, r.text

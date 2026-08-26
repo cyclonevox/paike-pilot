@@ -26,7 +26,11 @@ make docker-up                          # API :8000
 
 ## 使用流程
 
-1. **数据**：`POST /api/teachers|classes|courses|plans`（或 `/api/tools/plan` + `commit`）。
+1. **数据**（两条路径写同一 SQLite，求解器只读库）：
+   - 逐条 CRUD：`GET/POST /api/teachers|classes|courses|plans`，`GET/PUT/DELETE /api/.../{id}`。
+   - 整校名册：下载 `GET /api/export/master-template.xlsx`，填好后
+     `POST /api/import/master.xlsx`（默认 `dry_run=true` 预览，确认后再 `dry_run=false`）。
+   主数据导出：`GET /api/export/master.xlsx`（可回导）。清空：`POST /api/meta/reset`。
 2. **约束**：`POST /api/chat/parse` 把自然语言变成草案，核对后 `/api/constraints/bulk` 锁定；
    也可直接 POST 约束（`plan_block` 连堂、`teachers_mutex` 互斥、`teachers_same_slot` 同堂等）。
 3. **排课**：`POST /api/schedule/run`。硬约束必须满足才会标为 current；排不上的课时进 `unplaced`。

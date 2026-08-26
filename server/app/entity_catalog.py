@@ -29,9 +29,34 @@ def _strip(s: Any) -> str:
     return (str(s) if s is not None else "").strip()
 
 
+def coerce_opt_pos_int(v: Any, label: str) -> int | None:
+    if v is None or v == "":
+        return None
+    if isinstance(v, bool):
+        raise ValueError(f"{label}必须是正整数")
+    if isinstance(v, float):
+        if not v.is_integer():
+            raise ValueError(f"{label}必须是正整数")
+        v = int(v)
+    if isinstance(v, int):
+        n = v
+    else:
+        s = str(v).strip()
+        if not s:
+            return None
+        try:
+            n = int(s)
+        except ValueError:
+            raise ValueError(f"{label}必须是正整数") from None
+    if n <= 0:
+        raise ValueError(f"{label}必须是正整数")
+    return n
+
+
 def _v_teacher(conn: sqlite3.Connection, row: dict) -> None:
     if not _strip(row.get("name")):
         raise ValueError("老师姓名不能为空")
+    coerce_opt_pos_int(row.get("max_periods_per_day"), "日上课上限")
 
 
 def _v_class(conn: sqlite3.Connection, row: dict) -> None:
@@ -80,10 +105,11 @@ def _v_plan(conn: sqlite3.Connection, row: dict) -> None:
 ENTITIES: dict[str, EntityType] = {
     "teacher": EntityType(
         name="teacher", label="老师", table="teachers",
-        fields=("name", "subject", "note"),
+        fields=("name", "subject", "max_periods_per_day", "note"),
         required=("name",),
         llm_fragment=(
-            '新建老师：{"tool":"upsert_teacher","args":{"name":"姓名","subject":"备注可选"}}'
+            '新建老师：{"tool":"upsert_teacher","args":'
+            '{"name":"姓名","subject":"备注学科可选","max_periods_per_day":6,"note":"同名时必填"}}'
         ),
         validate=_v_teacher,
     ),
@@ -164,7 +190,9 @@ def prepare_row(kind: str, args: dict) -> dict:
         return {
             "name": _strip(a.get("name")),
             "subject": _strip(a.get("subject")) or None,
-            "max_periods_per_day": a.get("max_periods_per_day"),
+            "max_periods_per_day": coerce_opt_pos_int(
+                a.get("max_periods_per_day"), "日上课上限"
+            ),
             "note": _strip(a.get("note")) or None,
         }
     if kind == "class":

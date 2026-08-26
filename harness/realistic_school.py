@@ -295,6 +295,7 @@ def total_lessons(*, sport_weekly: int | None = None) -> int:
 
 
 def seed_via_api(client, *, sport_weekly: int | None = None) -> dict:
+    """逐条 REST CRUD 灌库（测单条增改与求解器共用同一张表）。"""
     ids: dict[str, dict[str, int]] = {
         "teachers": {}, "classes": {}, "courses": {},
     }
@@ -324,6 +325,20 @@ def seed_via_api(client, *, sport_weekly: int | None = None) -> dict:
         r = client.post("/api/plans", json=body)
         assert r.status_code == 201, r.text
     return ids
+
+
+def seed_via_xlsx(client, *, sport_weekly: int | None = None) -> dict:
+    """整校名册经 Excel 导入落库（与求解器同一 SQLite）。"""
+    from harness.master_io import import_records
+
+    return import_records(
+        client,
+        teachers=TEACHERS,
+        classes=CLASSES,
+        courses=COURSES,
+        plans=seed_plans(sport_weekly=sport_weekly),
+        settings=SETTINGS,
+    )
 
 
 def to_constraint_in(c: dict, ids: dict) -> dict[str, Any]:

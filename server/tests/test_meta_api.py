@@ -5,6 +5,10 @@ def test_teacher_crud_roundtrip(client):
     r = client.post("/api/teachers", json={"name": "张三", "subject": "数学"})
     assert r.status_code == 201
     tid = r.json()["id"]
+    one = client.get(f"/api/teachers/{tid}")
+    assert one.status_code == 200
+    assert one.json()["name"] == "张三" and one.json()["subject"] == "数学"
+    assert client.get("/api/teachers/999").status_code == 404
 
     r = client.put(f"/api/teachers/{tid}", json={"name": "张三", "subject": "物理"})
     assert r.status_code == 200 and r.json()["subject"] == "物理"
@@ -59,6 +63,21 @@ def test_plan_grade_mismatch_rejected(client):
     teaching = next(t["teaching"] for t in teachers if t["name"] == "甲")
     labels = {x["label"] for x in teaching}
     assert labels == {"八年级·数学", "七年级·自然"}
+
+
+def test_get_entity_by_id(client):
+    t = client.post("/api/teachers", json={"name": "乙"}).json()
+    cl = client.post("/api/classes", json={"name": "二班", "grade": "二年级"}).json()
+    co = client.post("/api/courses", json={"name": "语文", "grade": "二年级"}).json()
+    p = client.post("/api/plans", json={
+        "class_id": cl["id"], "course_id": co["id"],
+        "teacher_id": t["id"], "weekly_count": 2,
+    }).json()
+    assert client.get(f"/api/classes/{cl['id']}").json()["name"] == "二班"
+    assert client.get(f"/api/courses/{co['id']}").json()["label"] == "二年级·语文"
+    got = client.get(f"/api/plans/{p['id']}")
+    assert got.status_code == 200 and got.json()["weekly_count"] == 2
+    assert client.get("/api/plans/999").status_code == 404
 
 
 def test_plan_unique_and_ref_check(client, seeded):

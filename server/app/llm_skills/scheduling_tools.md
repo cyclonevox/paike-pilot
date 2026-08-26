@@ -46,7 +46,7 @@
 
 ## 主数据工具（与 entity catalog 同源）
 1. 老师（teacher）
-   新建老师：{"tool":"upsert_teacher","args":{"name":"姓名","subject":"备注可选"}}
+   新建老师：{"tool":"upsert_teacher","args":{"name":"姓名","subject":"备注学科可选","max_periods_per_day":6,"note":"同名时必填"}}
 2. 班级（class）
    新建班级：{"tool":"upsert_class","args":{"name":"三年级4班","grade":"三年级"}}
 3. 课程（course）
@@ -67,6 +67,7 @@
 ### 调用什么、何时调用
 - 排课条件 → `constraints`（后端会变成 upsert_constraint 草案）。
 - 缺老师/班级/课程/授课计划 → `actions` 用 upsert_*；名单里已有的实体禁止再「新建」一份同名。
+- 整校名册（老师/班级/课程/授课计划）走 Excel 导入，不要用对话逐条建二十个班；对话只处理约束和零星增改。
 - `plan_fixed` / `plan_block` / `plan_day_bound` / `plan_isolated` 都要求该班已有该课的授课计划；没有就先 `upsert_plan`，或追问周课时与任课老师。
 - **同一轮不要**既写新约束又 `run_schedule`：草案须人确认锁定后才会进入求解；未锁定就排课等于忽略刚说的规则。
 - 仅当用户明确说「开始排课 / 出课表 / 重排」且规则已是既有锁定条件时，才在 `actions` 里加 `run_schedule`。

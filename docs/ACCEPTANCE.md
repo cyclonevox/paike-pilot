@@ -5,7 +5,7 @@
 
 ---
 
-## 1. 防走偏三原则
+## 1. 防走偏原则
 
 1. **校验器独立原则**：`harness/verify_timetable.py` 校验课表正确性，但
    **禁止 import `app.scheduler`**。它按本文件 §2 的不变量独立重算，与排课算法互为冗余。
@@ -13,6 +13,8 @@
 3. **CI 无外网大模型**：GitHub Actions / `make test` 不依赖真实 API Key，LLM 一律 mock。
    **本地验收必须 live e2e**：非 CI 的 `harness/run_acceptance.sh` 用 OpenCode Go
    `gpt-5.6-luna` 跑「学校数据 + 教务口语 → 原语 → 求解器」。本期无前端冒烟。
+4. **使用路径接到排课**：产品流程是「进数 → 约束 → 排课 → 导出」。新增进数/改数路径
+   时必须补从该路径到 `schedule/run` + `verify_timetable` 的测试，不得只测导入或 CRUD。
 
 ---
 
@@ -82,13 +84,20 @@
 - 落库门禁：伪造违反 INV/Effect 的 placements 不得切换 current。
 
 ### L2 API 契约测试（server/tests/test_meta_api.py 等）
-- teachers/classes/courses/plans/constraints 的增删改查往返一致。
+- teachers/classes/courses/plans/constraints 的增删改查往返一致（含 `GET /{id}`）。
 - plans 的 UNIQUE(class_id,course_id) 冲突 → 4xx。
 - 删除老师 → 其 plans/constraints/timetable 级联清理（外键 ON DELETE CASCADE）。
 - settings 修改后在 /meta/summary 可见。
 - 错误响应形状为 `{"detail": str}`。
 - **课表版本**：连续两次 `/schedule/run` 保留两版；`/schedule/revert` 切回后 GET 与旧版一致；超出保留上限（默认 20）裁剪最旧。
 - **工具总线**：`/api/tools/plan` 写操作返回 draft；`/api/tools/commit` 落库；与 catalog 同源。
+- **主数据 Excel**：下载模板 → 填 fixtures → `dry_run=true` 不写库 → `dry_run=false&mode=replace` 后列表与文件一致。
+- **回得**：`realistic_school.seed_via_api`（REST CRUD 灌库）→ 导出 master → reset → 再导入 → 自然键集合与周课时一致（id 可变）。
+- 年级不一致、计划引用不存在的老师、同名老师无备注 → 400 + 行号，库不变。
+- `mode=merge` 只改一条周课时，其它计划与约束仍在。
+- 误传课表 `timetable.xlsx`（无四张名册 sheet）→ 400。
+- `POST /meta/reset` 无 `confirm` → 400；有 confirm 后实体与 current 课表皆空。
+- 老师/班级 HTTP 空姓名 → 400（与工具总线一致）。
 
 ### L3 LLM 解析测试（server/tests/test_llm.py，全部 mock transport）
 - prompt（Skill，由 catalog 生成）中包含实体清单与 settings。
@@ -109,7 +118,7 @@
 
 ### L4 黄金路径 e2e（server/tests/test_e2e.py）
 **剧本（模拟教务处老师真实操作，顺序执行）：**
-1. 重置临时库；经 API 载入 harness 标准数据集（fixtures.SEED）。
+1. 重置临时库；经 **REST CRUD** 载入 harness 标准数据集（`POST /teachers|classes|courses|plans`）。
 2. 手工加约束：李老师周三全天不排（locked=1, source=manual）。
 3. mock LLM 注入"王老师周五下午不排课"草案 → /chat/parse → /constraints/bulk 锁定。
 4. 锁定 plan_fixed：三年级2班体育固定周二第5节。
@@ -124,9 +133,20 @@
 **二期增补（`test_entity_tools.py`）**：mock LLM 产出 `upsert_class`/`upsert_course` →
 `tools/commit` → 再 `upsert_plan` → `schedule/run` → verify PASS。
 
+**Excel 全流程（`test_excel_flow_to_schedule_and_export`）**：
+下载模板 → 填写 fixtures → dry_run 预览不写库 → 导入 → GET 单条 → 加锁定约束 →
+`schedule/run` → verify → 导出课表 xlsx。证明 Excel 进数与 CRUD 一样能走到出品。
+
+**merge 后再排（`test_merge_keeps_constraints_and_other_plans`）**：改周课时后
+`schedule/run` + verify（INV-4）。
+
+**回得后再排（`test_roundtrip_realistic_school`）**：REST 灌库 → 导出 master → reset →
+再导入 → `schedule/run` + verify。
+
 ### L4b 现实学校 e2e（`harness/realistic_school.py` + `test_realistic_e2e.py`）
 
-这是产品形态的主路径：**先灌学校主数据，再把教务口语交给 LLM 拆成原语，最后求解器排课。**
+这是产品形态的主路径：**先用 Excel 灌学校主数据**，再把教务口语交给 LLM 拆成原语，最后求解器排课。
+（零星增改仍走 REST CRUD / 工具总线；L4 黄金路径覆盖逐条 POST。）
 
 **数据（`realistic_school`）**：江淮实验中学初中部，5 天 × 8 节；
 七年级 7 班、八年级 7 班、九年级 6 班共 20 班；约 50 位老师
@@ -173,6 +193,7 @@
 - [ ] **本地**（非 CI）：`pytest -m live -o addopts= server/tests/test_realistic_e2e.py` 全绿（Luna e2e）。
 - [ ] 新增约束类型 / 新硬规则 → **先**在本文档 §2 登记 INV 编号并实现校验，再写功能。
 - [ ] API 增删改 → 同步更新 ARCHITECTURE.md §6。
+- [ ] 新增使用路径（进数/导入/合并等）→ 有从该路径到排课（+ 必要时导出）的测试。
 - [ ] 不引入新的运行时外部服务依赖。
 
 ## 5. 运行方式

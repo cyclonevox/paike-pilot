@@ -5,7 +5,6 @@
 """
 import io
 import json
-import sqlite3
 import sys
 from pathlib import Path
 
@@ -17,14 +16,18 @@ sys.path.insert(0, str(ROOT / "server"))
 
 from app import llm  # noqa: E402
 
-from harness import fixtures, verify_timetable  # noqa: E402
+from harness import fixtures  # noqa: E402
+from harness.master_io import (  # noqa: E402
+    collect_ids,
+    fill_template,
+    post_import,
+    verify_current,
+)
 
 
 def _verify(client):
     """不变量全量校验（核心验收步骤）。"""
-    rep = verify_timetable.verify(sqlite3.connect(client.db_path))
-    assert rep.passed, str(rep)
-    return rep
+    verify_current(client)
 
 
 def test_golden_path(client, seeded, monkeypatch):
@@ -97,3 +100,64 @@ def test_golden_path(client, seeded, monkeypatch):
     r = client.post("/api/schedule/run", json={})
     assert r.status_code == 200 and r.json()["placed"] == 0
     _verify(client)
+
+
+def test_excel_flow_to_schedule_and_export(client):
+    """模板 → 预览 → 导入 → CRUD 读改 → 约束 → 排课 → 校验 → 导出课表。"""
+    tmpl = client.get("/api/export/master-template.xlsx")
+    assert tmpl.status_code == 200
+    data = fill_template(
+        tmpl.content,
+        teachers=fixtures.TEACHERS,
+        classes=fixtures.CLASSES,
+        courses=fixtures.COURSES,
+        plans=fixtures.seed_plans(),
+    )
+    preview = post_import(client, data, dry_run=True)
+    assert preview.status_code == 200
+    assert preview.json()["ok"] and not preview.json()["applied"]
+    assert client.get("/api/teachers").json() == []
+
+    applied = post_import(client, data, dry_run=False, mode="replace")
+    assert applied.status_code == 200, applied.text
+    assert applied.json()["applied"]
+    ids = collect_ids(client, course_short=True)
+
+    tid = ids["teachers"]["张建国"]
+    one = client.get(f"/api/teachers/{tid}")
+    assert one.status_code == 200 and one.json()["name"] == "张建国"
+    assert client.put(f"/api/teachers/{tid}", json={
+        "name": "张建国", "subject": "数学", "note": "年级组长",
+    }).status_code == 200
+
+    mc = fixtures.MANUAL_CONSTRAINT
+    assert client.post("/api/constraints", json={
+        "type": mc["type"], "teacher_id": ids["teachers"][mc["teacher"]],
+        "day": mc["day"], "period_start": mc["period_start"],
+        "period_end": mc["period_end"], "locked": True, "source": "manual",
+    }).status_code == 201
+    fc = fixtures.FIXED_CONSTRAINT
+    assert client.post("/api/constraints", json={
+        "type": fc["type"], "class_id": ids["classes"][fc["class"]],
+        "course_id": ids["courses"][fc["course"]],
+        "day": fc["day"], "period_start": fc["period"], "period_end": fc["period"],
+        "locked": True, "source": "manual",
+    }).status_code == 201
+
+    r = client.post("/api/schedule/run", json={})
+    assert r.status_code == 200, r.text
+    assert r.json()["unplaced_count"] == 0
+    _verify(client)
+
+    entries = client.get(
+        "/api/schedule", params={"class_id": ids["classes"]["三年级2班"]},
+    ).json()["entries"]
+    assert len(entries) == 17
+    pe = [e for e in entries if e["course_name"] == "体育"]
+    assert any(e["day"] == 2 and e["period"] == 5 for e in pe)
+
+    xlsx = client.get("/api/export/timetable.xlsx")
+    assert xlsx.status_code == 200
+    wb = load_workbook(io.BytesIO(xlsx.content))
+    cell = wb["三年级2班"].cell(row=2 + 5, column=3).value
+    assert "体育" in cell and "赵敏" in cell
