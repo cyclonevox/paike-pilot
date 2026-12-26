@@ -10,5 +10,4 @@ ignore = [
 ]
 
 [tool.ruff.lint.per-file-ignores]
-"server/tests/*" = ["E402"]
-"harness/*" = ["E402"]
+"server/tests/**" = ["E402"]

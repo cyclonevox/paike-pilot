@@ -1,4 +1,4 @@
-"""Offline tests for the three-tier v2 eval suite (no LLM keys, no harness deps)."""
+"""Offline tests for the three-tier v2 eval suite (no LLM keys, no legacy deps)."""
 from __future__ import annotations
 
 import json

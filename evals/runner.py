@@ -36,6 +36,11 @@ from app.domain import (
 
 from .school_20c import SchoolFixture
 
+# `python -m evals.runner` 会把本模块加载为 `__main__`；注册别名避免
+# scenarios_anti_drift 再次导入 `evals.runner` 产生两份 AssertionResult 类型。
+if __name__ == "__main__":  # pragma: no cover
+    sys.modules.setdefault("evals.runner", sys.modules[__name__])
+
 
 @dataclass(frozen=True)
 class EvalCaseResult:
@@ -612,20 +617,39 @@ def load_agent_runtime_factory(spec: str | None = None) -> AgentRuntimeFactory:
     return factory
 
 
+def _normalize_tiers(raw: Sequence[str]) -> tuple[str, ...]:
+    """Accept `--tiers A B`, `--tiers A,B,C` or `--tiers A,B C` in any mix."""
+    tokens: list[str] = []
+    for item in raw:
+        for part in str(item).split(","):
+            cleaned = part.strip().upper()
+            if cleaned:
+                tokens.append(cleaned)
+    if not tokens:
+        raise ValueError("--tiers 至少需要一个档位（A / B / C）")
+    unknown = [token for token in tokens if token not in ("A", "B", "C")]
+    if unknown:
+        raise ValueError(f"未知评测档位: {unknown}（仅支持 A / B / C）")
+    ordered: list[str] = []
+    for token in ("A", "B", "C"):
+        if token in tokens:
+            ordered.append(token)
+    return tuple(ordered)
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="paike-pilot v2 eval suite runner")
     parser.add_argument(
         "--mode",
-        choices=("solver", "agent", "both"),
-        default="solver",
-        help="运行求解器分级评测、Agent 对抗评测，或两者",
+        choices=("auto", "solver", "agent", "both"),
+        default="auto",
+        help="运行求解器分级评测、Agent 对抗评测，或两者（默认按 tiers 自动选择）",
     )
     parser.add_argument(
         "--tiers",
         nargs="+",
-        default=["A", "B"],
-        choices=("A", "B"),
-        help="solver 模式运行哪些档位（默认 A B）",
+        default=["A", "B", "C"],
+        help="评测档位：A（20班压测）、B（18班真实中学+5轮微调）、C（防偏对抗）；可用逗号或空格分隔",
     )
     parser.add_argument(
         "--live",
@@ -662,12 +686,30 @@ def main(argv: Sequence[str] | None = None) -> int:
     reports: list[EvalReport] = []
 
     try:
-        if args.mode in ("solver", "both"):
+        tiers = _normalize_tiers(args.tiers)
+        solver_tiers = tuple(tier for tier in tiers if tier in ("A", "B"))
+        run_agent_tier = "C" in tiers
+        if args.mode == "solver":
+            run_solver = bool(solver_tiers)
+            run_agent = False
+        elif args.mode == "agent":
+            run_solver = False
+            run_agent = run_agent_tier
+        elif args.mode == "both":
+            run_solver = bool(solver_tiers)
+            run_agent = run_agent_tier
+        else:  # auto
+            run_solver = bool(solver_tiers)
+            run_agent = run_agent_tier
+        if not run_solver and not run_agent:
+            raise ValueError("当前模式与 tiers 组合没有可运行的评测档位")
+
+        if run_solver:
             solver, verifier = build_default_solver_stack(
                 solver_spec=args.solver_class,
                 verifier_spec=args.verifier_class,
             )
-            report = run_solver_eval(solver, verifier, tiers=tuple(args.tiers))
+            report = run_solver_eval(solver, verifier, tiers=solver_tiers)
             reports.append(report)
             print(
                 f"[solver] {report.passed}/{report.total} passed, "
@@ -675,7 +717,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 flush=True,
             )
 
-        if args.mode in ("agent", "both"):
+        if run_agent:
             factory = load_agent_runtime_factory(args.agent_factory)
             report = run_agent_eval(factory, live=args.live)
             reports.append(report)

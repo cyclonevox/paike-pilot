@@ -10,37 +10,26 @@ from __future__ import annotations
 
 import copy
 import json
-import os
 from collections import deque
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any, Literal
 
 import httpx
 
+from .. import config as app_config
 from ..domain import LLMResponse, ToolCallRequest, ToolDefinition
 
-OPENCODE_AUTH_PATH = Path.home() / ".local/share/opencode/auth.json"
-OPENCODE_ZEN_BASE_URL = "https://opencode.ai/zen/v1"
-OPENCODE_ZEN_DEFAULT_MODEL = "deepseek-v4-flash-free"
-OPENCODE_GO_BASE_URL = "https://opencode.ai/zen/go/v1"
-OPENCODE_GO_DEFAULT_MODEL = "gpt-5.6-luna"
-DEEPSEEK_DEFAULT_BASE_URL = "https://api.deepseek.com"
-DEEPSEEK_DEFAULT_MODEL = "deepseek-chat"
-OPENAI_DEFAULT_BASE_URL = "https://api.openai.com/v1"
-OPENAI_DEFAULT_MODEL = "gpt-4o-mini"
-
-# 这些模型在 OpenCode Go/Zen 上走 Responses API，而不是 /chat/completions
-RESPONSES_API_MODELS = frozenset({
-    "gpt-5.6-luna",
-    "gpt-5.6-sol",
-    "gpt-5.6-terra",
-    "gpt-5.5",
-    "gpt-5.5-pro",
-    "grok-4.5",
-    "muse-spark-1.2-contributor",
-})
+OPENCODE_AUTH_PATH = app_config.OPENCODE_AUTH_PATH
+OPENCODE_ZEN_BASE_URL = app_config.OPENCODE_ZEN_BASE_URL
+OPENCODE_ZEN_DEFAULT_MODEL = app_config.OPENCODE_ZEN_DEFAULT_MODEL
+OPENCODE_GO_BASE_URL = app_config.OPENCODE_GO_BASE_URL
+OPENCODE_GO_DEFAULT_MODEL = app_config.OPENCODE_GO_DEFAULT_MODEL
+DEEPSEEK_DEFAULT_BASE_URL = app_config.DEEPSEEK_DEFAULT_BASE_URL
+DEEPSEEK_DEFAULT_MODEL = app_config.DEEPSEEK_DEFAULT_MODEL
+OPENAI_DEFAULT_BASE_URL = app_config.OPENAI_DEFAULT_BASE_URL
+OPENAI_DEFAULT_MODEL = app_config.OPENAI_DEFAULT_MODEL
+RESPONSES_API_MODELS = app_config.RESPONSES_API_MODELS
 
 ApiStyle = Literal["chat", "responses"]
 
@@ -58,85 +47,19 @@ class LLMConfig:
     timeout_sec: float = 60.0
 
 
-def _opencode_api_key(provider: str) -> str:
-    try:
-        data = json.loads(OPENCODE_AUTH_PATH.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return ""
-    entry = data.get(provider) if isinstance(data, dict) else None
-    if isinstance(entry, dict) and entry.get("type") == "api":
-        return str(entry.get("key") or "")
-    return ""
-
-
-def _discover_opencode() -> tuple[str, str, str]:
-    """返回 (api_key, base_url, model)，优先 Zen，其次 Go。"""
-    zen = _opencode_api_key("opencode")
-    if zen:
-        return zen, OPENCODE_ZEN_BASE_URL, OPENCODE_ZEN_DEFAULT_MODEL
-    go = _opencode_api_key("opencode-go")
-    if go:
-        return go, OPENCODE_GO_BASE_URL, OPENCODE_GO_DEFAULT_MODEL
-    return "", OPENCODE_ZEN_BASE_URL, OPENCODE_ZEN_DEFAULT_MODEL
-
-
-def _env_first(*names: str) -> str:
-    for name in names:
-        value = os.getenv(name, "").strip()
-        if value:
-            return value
-    return ""
-
-
 def detect_api_style(model: str, base_url: str = "") -> ApiStyle:
-    """按模型名推断 API 风格；显式 base_url 以 /responses 结尾时也走 Responses。"""
-    if model in RESPONSES_API_MODELS or model.startswith("gpt-5") or model.startswith("grok-"):
-        return "responses"
-    if base_url.rstrip("/").endswith("/responses"):
-        return "responses"
-    return "chat"
+    return app_config.detect_api_style(model, base_url)
 
 
 def resolve_llm_config() -> LLMConfig:
-    """按环境变量 → OpenCode 凭据的顺序解析 LLM 配置。"""
-    api_key = _env_first("PAIKE_LLM_API_KEY", "DEEPSEEK_API_KEY", "OPENAI_API_KEY")
-    base_url = _env_first("PAIKE_LLM_BASE_URL", "DEEPSEEK_BASE_URL", "OPENAI_BASE_URL")
-    model = _env_first("PAIKE_LLM_MODEL", "DEEPSEEK_MODEL", "OPENAI_MODEL")
-    if api_key:
-        using_openai_only = (
-            not _env_first("PAIKE_LLM_API_KEY")
-            and not _env_first("DEEPSEEK_API_KEY")
-        )
-        if not base_url:
-            base_url = OPENAI_DEFAULT_BASE_URL if using_openai_only else DEEPSEEK_DEFAULT_BASE_URL
-        if not model:
-            model = OPENAI_DEFAULT_MODEL if using_openai_only else DEEPSEEK_DEFAULT_MODEL
-    else:
-        discovered_key, discovered_url, discovered_model = _discover_opencode()
-        api_key = discovered_key
-        base_url = base_url or discovered_url
-        model = model or discovered_model
-    style_env = _env_first("PAIKE_LLM_API_STYLE", "LLM_API_STYLE").lower()
-    if style_env in ("chat", "responses"):
-        style: ApiStyle = style_env  # type: ignore[assignment]
-    else:
-        style = detect_api_style(model, base_url)
-
-    raw_timeout = _env_first("LLM_TIMEOUT_SECONDS")
-    timeout = 60.0
-    if raw_timeout:
-        try:
-            timeout = float(raw_timeout)
-        except ValueError:
-            timeout = 60.0
-    if timeout <= 0:
-        timeout = 60.0
+    """按环境变量 → OpenCode 凭据的顺序解析 LLM 配置（与 server/app/config.py 同源）。"""
+    settings = app_config.load_llm_settings()
     return LLMConfig(
-        api_key=api_key,
-        base_url=base_url or OPENCODE_ZEN_BASE_URL,
-        model=model or DEEPSEEK_DEFAULT_MODEL,
-        api_style=style,
-        timeout_sec=timeout,
+        api_key=settings.api_key,
+        base_url=settings.base_url,
+        model=settings.model,
+        api_style=settings.api_style,
+        timeout_sec=settings.timeout_seconds,
     )
 
 
@@ -272,7 +195,7 @@ class OpenAICompatibleTransport:
         self.timeout_sec = float(
             timeout_sec if timeout_sec is not None else (resolved.timeout_sec if resolved else 60.0)
         )
-        style_env = _env_first("PAIKE_LLM_API_STYLE", "LLM_API_STYLE").lower()
+        style_env = app_config.env_first("PAIKE_LLM_API_STYLE", "LLM_API_STYLE").lower()
         if api_style in ("chat", "responses"):
             self.api_style: ApiStyle = api_style  # type: ignore[assignment]
         elif style_env in ("chat", "responses"):

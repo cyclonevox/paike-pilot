@@ -12,7 +12,7 @@ concurrency:
 
 jobs:
   lint-test:
-    name: Lint & Test
+    name: Lint & Test (v2)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -29,13 +29,16 @@ jobs:
           pip install -r server/requirements.txt
 
       - name: Ruff
-        run: ruff check server harness
+        run: ruff check server evals
 
-      - name: Pytest + verifier self-test
-        run: |
-          python -m pytest server/tests harness -q
-          python harness/verify_timetable.py --self-test
-          python harness/verify_effects.py --self-test
+      - name: Pytest v2
+        run: pytest server/tests/v2 -q
+
+      - name: Verifier self-test
+        run: PYTHONPATH=server python -m app.verifier.checker --self-test
+
+      - name: Evals A/B/C (offline)
+        run: PYTHONPATH=server:. python -m evals.runner --tiers A,B,C
 
   docker:
     name: Docker build (api)

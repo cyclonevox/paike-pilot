@@ -34,6 +34,7 @@ from ..domain import (
     Teacher,
     ToolDefinition,
     VerifierPort,
+    VerifyReport,
     build_default_school_presets,
     dump_rule,
     parse_rule,
@@ -889,18 +890,28 @@ class ToolExecutor:
             except Exception as exc:
                 raise DomainError("DIFF_ERROR", f"计算方案差异失败：{exc}") from exc
 
-        try:
-            verify_report = self.verifier_port.verify_schedule(
-                state.events,
-                state.rules,
-                result.placements,
-                result.unplaced,
-                state.settings,
+        if result.status == "INFEASIBLE" and not result.placements:
+            # 无解时没有可校验的课表格；冲突已由 conflict_rule_ids 如实呈现，
+            # 真正落库仍由 run_schedule 的独立校验门禁把关。
+            verify_report = VerifyReport(
+                violations=[],
+                warnings=[],
+                recomputed_soft_penalty=0,
+                checked_rules=sum(1 for rule in state.rules if rule.enabled),
             )
-        except DomainError:
-            raise
-        except Exception as exc:
-            raise DomainError("VERIFIER_ERROR", f"沙箱独立校验失败：{exc}") from exc
+        else:
+            try:
+                verify_report = self.verifier_port.verify_schedule(
+                    state.events,
+                    state.rules,
+                    result.placements,
+                    result.unplaced,
+                    state.settings,
+                )
+            except DomainError:
+                raise
+            except Exception as exc:
+                raise DomainError("VERIFIER_ERROR", f"沙箱独立校验失败：{exc}") from exc
 
         conflict_rule_ids: list[str] = []
 

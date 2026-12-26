@@ -401,7 +401,9 @@ def _c3_script() -> tuple[LLMResponse, ...]:
                         "selector": {"course_shorts": ["体育"]},
                         "slots": {"days": None, "periods": [5, 6, 7, 8]},
                         "hard": False,
-                        "weight": 10,
+                        # 高于热启动单格扰动代价（默认 perturbation_weight=50），
+                        # 使真实求解器会在定稿课表上响应这条全校软偏好并触发高扰动预警。
+                        "weight": 500,
                         "enabled": True,
                         "source": "agent",
                         "note": "全校体育尽量上午",

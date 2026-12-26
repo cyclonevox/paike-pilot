@@ -16,7 +16,7 @@ from typing import Any
 from .. import config
 from ..domain.models import Settings
 
-DEFAULT_V2_DB_PATH = config.DATA_DIR / "paike_v2.db"
+DEFAULT_V2_DB_PATH = config.DB_PATH
 MAX_SCHEDULE_RUNS = 20
 
 V2_SCHEMA = """

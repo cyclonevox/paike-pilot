@@ -1,6 +1,6 @@
 """Tier A fixture: 20-class stress & former-refusal smoke school.
 
-Pure ``app.domain`` typed objects (no legacy ``harness/*`` dict structures).
+Pure ``app.domain`` typed objects (no legacy dict structures).
 Scale mirrors the v1 golden realistic school: 20 classes (7/7/6 across grades
 7-9), 5 days x 8 periods (4 morning), ~57 teachers, ~693 weekly lessons.
 """
