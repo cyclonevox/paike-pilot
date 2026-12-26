@@ -81,6 +81,8 @@ L0 常识包 `build_default_school_presets()` 全为 `source=preset, hard=False`
 
 - **求解（CPSATSolver）**：字典序多阶段 CP-SAT：
   严格可行优化软罚分 → 不可行时允许 `allow_partial` 最小化缺排 → 固定最小缺排数再优化软罚分与扰动；
+  `allow_partial` 仅放宽课时缺口，硬 `sequence` 连堂块数不降级，无可行块时仍返回 `INFEASIBLE`
+  （口径见 `docs/ACCEPTANCE.md` INV-9 边界说明）；
   支持热启动基准课表 `base_placements` 与 `perturbation_weight` 最小扰动；
   输出结构化 `ScheduleDiff`（moved_ratio > 10% 或 moved_count > 20 触发 `churn_warning`）。
 - **冲突诊断（diagnose_conflicts）**：纯可行性 CP-SAT + 规则假设字面量 → `SufficientAssumptionsForInfeasibility` 得冲突核规则 ID。
@@ -125,6 +127,11 @@ L0 常识包 `build_default_school_presets()` 全为 `source=preset, hard=False`
 
 `POST /io/master.xlsx`：multipart `file` + query `replace_existing`（默认 false）；
 上传文件上限 10MB；工作簿 sheet：Settings / Teachers / Classes / Courses / ResourcePools / Events。
+路由层在 multipart 解析/落盘前按 `Content-Length` 与流式字节上限（10MB + 64KB multipart
+开销余量）提前返回 413 `FILE_TOO_LARGE`，解析后仍按文件本体 10MB 精确判定。
+
+`PUT /settings`：请求体为部分字段补丁，在单个 `BEGIN IMMEDIATE` 写事务内读取-合并-校验-写入；
+并发部分更新按事务串行化，不会因跨连接先读后写而互相覆盖。
 
 ## 8. 配置与凭据
 

@@ -157,10 +157,18 @@ def init_v2_db(db_path: Path | str | None = None) -> None:
 
 
 @contextmanager
-def connect_v2(db_path: Path | str | None = None) -> Iterator[sqlite3.Connection]:
-    """Open a v2 SQLite connection, commit on normal exit, rollback on error."""
+def connect_v2(
+    db_path: Path | str | None = None, *, immediate: bool = False,
+) -> Iterator[sqlite3.Connection]:
+    """Open a v2 SQLite connection, commit on normal exit, rollback on error.
+
+    ``immediate=True`` issues ``BEGIN IMMEDIATE`` to take the write lock before
+    any read, so read-modify-write sequences cannot interleave across connections.
+    """
     conn = _open_connection(db_path)
     try:
+        if immediate:
+            conn.execute("BEGIN IMMEDIATE")
         yield conn
         conn.commit()
     except Exception:

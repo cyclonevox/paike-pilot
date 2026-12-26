@@ -36,6 +36,14 @@ SETTING_KEYS = ("days_per_week", "periods_per_day", "morning_periods")
 MAX_MASTER_WORKBOOK_BYTES = 10 * 1024 * 1024
 
 
+def file_too_large_error() -> DomainError:
+    return DomainError(
+        "FILE_TOO_LARGE",
+        f"Excel 文件超过大小上限（{MAX_MASTER_WORKBOOK_BYTES // (1024 * 1024)}MB）",
+        {"max_bytes": MAX_MASTER_WORKBOOK_BYTES},
+    )
+
+
 # ---- shared workbook helpers ----
 
 
@@ -300,11 +308,7 @@ def import_master_workbook(
     data: bytes, command: CommandPort, *, replace_existing: bool = False,
 ) -> dict[str, int]:
     if len(data) > MAX_MASTER_WORKBOOK_BYTES:
-        raise DomainError(
-            "FILE_TOO_LARGE",
-            f"Excel 文件超过大小上限（{MAX_MASTER_WORKBOOK_BYTES // (1024 * 1024)}MB）",
-            {"max_bytes": MAX_MASTER_WORKBOOK_BYTES},
-        )
+        raise file_too_large_error()
     try:
         wb = load_workbook(io.BytesIO(data), data_only=True)
     except Exception as exc:

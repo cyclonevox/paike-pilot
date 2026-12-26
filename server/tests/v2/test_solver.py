@@ -16,6 +16,7 @@ from app.domain import (
     SequenceRule,
     Settings,
     SlotSelector,
+    UnplacedItem,
     Violation,
     build_default_school_presets,
 )
@@ -997,3 +998,45 @@ def test_custom_rule_hook_and_disabled_rules():
     core_facade, stats_facade = solver.diagnose_conflicts(events, [], settings, time_limit_sec=5)
     assert core_facade == []
     assert stats_facade.status in ("OPTIMAL", "FEASIBLE")
+
+
+def test_hard_block_partial_mode_infeasible_when_teacher_fully_blocked():
+    settings = Settings(days_per_week=2, periods_per_day=4, morning_periods=2)
+    ev = make_event("e_block", "物理", ("c1",), ("t_blocked",), weekly_count=3)
+    block = SequenceRule(
+        id="r_block_physics",
+        mode="block",
+        selector=EventSelector(event_ids=("e_block",)),
+        size=2,
+        min_blocks=1,
+        hard=True,
+    )
+    blocked = AvailabilityRule(
+        id="r_teacher_blocked_all_week",
+        selector=EventSelector(teacher_ids=("t_blocked",)),
+        slots=SlotSelector(),
+        hard=True,
+    )
+
+    res = solve(
+        [ev], [block, blocked], settings, allow_partial=True, time_limit_sec=5
+    )
+    assert res.status == "INFEASIBLE"
+    assert res.placements == []
+    assert res.unplaced == []
+
+    # Verifier 对同一硬连堂边界判 hard 违例，保证不会静默产出违反 INV-9 的 PARTIAL。
+    rep = verify_schedule(
+        [ev],
+        [block],
+        [],
+        [UnplacedItem(event_id="e_block", missing=3, reason="教师整周禁排")],
+        settings,
+    )
+    assert not rep.passed
+    assert any(
+        v.code == "SEQUENCE_BLOCK"
+        and v.rule_id == "r_block_physics"
+        and v.severity == "hard"
+        for v in rep.violations
+    )

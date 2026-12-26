@@ -45,6 +45,7 @@ from ..domain import (
     VerifyReport,
     build_default_school_presets,
     dump_rule,
+    extract_mutation_id,
     parse_rule,
     unwrap_mutation_payload,
 )
@@ -329,11 +330,7 @@ def mutation_fingerprint(mutations: Sequence[Mutation]) -> str:
 
 
 def _try_extract_id(payload: dict[str, Any], key: str) -> str | None:
-    for field in (key, "id"):
-        value = payload.get(field)
-        if isinstance(value, str) and value.strip():
-            return value.strip()
-    return None
+    return extract_mutation_id(payload, key)
 
 
 def _extract_id(payload: dict[str, Any], key: str) -> str:

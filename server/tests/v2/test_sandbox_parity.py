@@ -352,6 +352,50 @@ def test_parity_delete_cascades_and_orphan_cleanup(tmp_path: Path) -> None:
     assert {e.id for e in q_course.list_events()} == {"ev_math"}
 
 
+def test_parity_conflicting_id_and_specific_key_priority(tmp_path: Path) -> None:
+    cmd, q = _seed_pair(tmp_path / "conflicting_ids")
+    _assert_parity_success(
+        cmd,
+        q,
+        [Mutation(
+            op="delete_teacher",
+            payload={"id": "t1", "teacher_id": "t2"},
+            summary="专用键优先删除 t2",
+        )],
+    )
+    assert {t.id for t in q.list_teachers()} == {"t1"}
+    combined = next(e for e in q.list_events() if e.id == "ev_combined")
+    assert combined.teacher_ids == ("t1",)
+
+    _assert_parity_success(
+        cmd,
+        q,
+        [Mutation(
+            op="toggle_rule",
+            payload={
+                "id": "r_pin_day5",
+                "rule_id": "preset_core_prefer_morning",
+                "enabled": False,
+            },
+            summary="停用 preset 而不是 pin",
+        )],
+    )
+    rules_by_id = {r.id: r for r in q.list_rules()}
+    assert rules_by_id["preset_core_prefer_morning"].enabled is False
+    assert rules_by_id["r_pin_day5"].enabled is True
+
+    _assert_parity_success(
+        cmd,
+        q,
+        [Mutation(
+            op="delete_rule",
+            payload={"id": "preset_core_prefer_morning", "rule_id": "r_pin_day5"},
+            summary="删除 pin 而不是 preset",
+        )],
+    )
+    assert {r.id for r in q.list_rules()} == {"preset_core_prefer_morning"}
+
+
 def test_parity_settings_pin_conflict_and_pin_bounds(tmp_path: Path) -> None:
     cmd, q = _seed_pair(tmp_path / "settings")
     _assert_parity_error(
