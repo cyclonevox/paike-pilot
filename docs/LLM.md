@@ -53,6 +53,9 @@ LLM 永远不直接生成 timetable 或直接写库；写操作只有 `approve` 
 
 `OpenAICompatibleTransport` 支持 Chat Completions 与 Responses API 的 tool calling；
 `ScriptedLLMTransport` 提供离线剧本，用于单测与 Tier C 离线评测。
+Responses API 模型默认 `reasoning_effort=xhigh`，按协议透传为请求体
+`reasoning: {"effort": ...}`；未显式设置 `LLM_TIMEOUT_SECONDS` 时 Responses API
+默认超时 240s，Chat Completions 默认 60s。
 `/healthz` 只返回脱敏 provider/model，不返回任何 Key。
 
 ## 5. 评测与观测

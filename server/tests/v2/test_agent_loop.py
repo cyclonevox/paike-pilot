@@ -20,12 +20,15 @@ from app.agent import (
     ToolExecutor,
     apply_mutations_to_snapshot,
 )
+from app.api.deps import _default_transport
+from app.config import load_llm_settings
 from app.domain import (
     DEFAULT_CHURN_COUNT_THRESHOLD,
     DEFAULT_CHURN_RATIO_THRESHOLD,
     AgentSessionRecord,
     ClassGroup,
     Course,
+    DomainError,
     Event,
     LLMResponse,
     Mutation,
@@ -271,6 +274,7 @@ class MemoryPorts:
         self.apply_calls: list[list[Mutation]] = []
         self.run_calls: list[dict[str, Any]] = []
         self.saved_sessions: list[AgentSessionRecord] = []
+        self.run_error: Exception | None = None
         self._run_counter = 0
 
     def seed_basic(self) -> None:
@@ -534,6 +538,8 @@ class MemoryPorts:
             "seed": seed,
             "note": note,
         })
+        if self.run_error is not None:
+            raise self.run_error
         self._run_counter += 1
         run_id = f"run_{self._run_counter}"
         placements: list[Placement] = []
@@ -844,6 +850,105 @@ def test_approve_without_auto_run_skips_reschedule():
     assert ports.sessions["sess_no_run"].status == "idle"
     assert ports.sessions["sess_no_run"].pending_proposal is None
     assert len(solver.solve_calls) == 1
+
+
+def test_approve_rejects_stale_proposal_before_applying_mutations():
+    ports = MemoryPorts()
+    ports.seed_basic()
+    math_event = ports.events["ev_7_math"]
+    seed_run(ports, "run_base", [placement_for(math_event, 1, 1, meeting_index=0)])
+    mutation = upsert_rule_mutation("r_stale_rule", hard=False)
+    script = [{
+        "tool": "propose_changes",
+        "arguments": {"summary": "基于旧版本重排", "mutations": [mutation]},
+    }]
+    runtime, _, _, _ = make_runtime(ports, script)
+    response = runtime.handle_message("sess_stale", "帮我加条软规则")
+    assert response.status == "waiting_approval"
+    proposal = response.proposal
+    assert proposal is not None and proposal.base_run_id == "run_base"
+
+    seed_run(ports, "run_other", [placement_for(math_event, 2, 2, meeting_index=0)])
+    with pytest.raises(DomainError) as exc:
+        runtime.approve("sess_stale")
+
+    assert exc.value.code == "STALE_PROPOSAL"
+    assert exc.value.details == {
+        "proposal_id": proposal.proposal_id,
+        "base_run_id": "run_base",
+        "current_run_id": "run_other",
+    }
+    assert ports.apply_calls == []
+    assert ports.run_calls == []
+    assert "r_stale_rule" not in ports.rules
+    saved = ports.sessions["sess_stale"]
+    assert saved.status == "waiting_approval"
+    assert saved.pending_proposal == proposal
+
+
+def test_approve_reports_schedule_failure_after_mutations_applied():
+    ports = MemoryPorts()
+    ports.seed_basic()
+    ports.run_error = DomainError(
+        "SCHEDULE_INFEASIBLE",
+        "当前约束条件下无可行排课方案",
+        {"conflict_rule_ids": ["r_hard_conflict"]},
+    )
+    mutation = upsert_rule_mutation("r_applied_but_no_run", hard=False)
+    script = [{
+        "tool": "propose_changes",
+        "arguments": {"summary": "应用后重排失败", "mutations": [mutation]},
+    }]
+    runtime, _, _, _ = make_runtime(ports, script)
+    response = runtime.handle_message("sess_schedule_fail", "加条软规则并重排")
+    assert response.status == "waiting_approval"
+
+    result = runtime.approve("sess_schedule_fail")
+
+    assert result.approved is True
+    assert result.applied_count == 1
+    assert result.run_id is None
+    assert result.status == "idle"
+    assert result.diff is None
+    assert result.schedule_error is not None
+    assert result.schedule_error["code"] == "SCHEDULE_INFEASIBLE"
+    assert result.schedule_error["details"]["conflict_rule_ids"] == ["r_hard_conflict"]
+    assert "已应用 1 项变更" in result.summary
+    assert "自动重排失败" in result.summary
+    assert "人工诊断" in result.summary
+    assert "r_applied_but_no_run" in ports.rules
+    assert len(ports.apply_calls) == 1
+    assert len(ports.run_calls) == 1
+    saved = ports.sessions["sess_schedule_fail"]
+    assert saved.status == "idle"
+    assert saved.pending_proposal is None
+
+
+def test_approve_marks_stale_when_current_run_appears_after_proposal():
+    ports = MemoryPorts()
+    ports.seed_basic()
+    mutation = upsert_rule_mutation("r_no_base", hard=False)
+    runtime, _, _, _ = make_runtime(ports, [{
+        "tool": "propose_changes",
+        "arguments": {"summary": "无基准版本时提案", "mutations": [mutation]},
+    }])
+    response = runtime.handle_message("sess_stale_none", "加条软规则")
+    assert response.proposal is not None
+    assert response.proposal.base_run_id is None
+
+    seed_run(
+        ports,
+        "run_new_current",
+        [placement_for(ports.events["ev_7_math"], 1, 1, meeting_index=0)],
+    )
+    with pytest.raises(DomainError) as exc:
+        runtime.approve("sess_stale_none")
+
+    assert exc.value.code == "STALE_PROPOSAL"
+    assert exc.value.details["base_run_id"] is None
+    assert exc.value.details["current_run_id"] == "run_new_current"
+    assert ports.apply_calls == []
+    assert "r_no_base" not in ports.rules
 
 
 # ---- 2. 裸奔拦截与 dry_run 复用 ----
@@ -1702,6 +1807,85 @@ def test_dry_run_explicit_base_run_id_and_missing_base_error():
 # ---- 6. LLM 客户端与 Prompt ----
 
 
+_LLM_ENV_NAMES = (
+    "PAIKE_LLM_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "OPENAI_API_KEY",
+    "PAIKE_LLM_BASE_URL",
+    "DEEPSEEK_BASE_URL",
+    "OPENAI_BASE_URL",
+    "PAIKE_LLM_MODEL",
+    "DEEPSEEK_MODEL",
+    "OPENAI_MODEL",
+    "PAIKE_LLM_API_STYLE",
+    "LLM_API_STYLE",
+    "LLM_TIMEOUT_SECONDS",
+    "LLM_REASONING_EFFORT",
+)
+
+
+def _clear_llm_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in _LLM_ENV_NAMES:
+        monkeypatch.delenv(name, raising=False)
+
+
+def test_load_llm_settings_defaults_reasoning_effort_and_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    _clear_llm_env(monkeypatch)
+    monkeypatch.setenv("PAIKE_LLM_API_KEY", "test-key")
+    monkeypatch.setenv("PAIKE_LLM_BASE_URL", "https://opencode.ai/zen/go/v1")
+    monkeypatch.setenv("PAIKE_LLM_MODEL", "gpt-5.6-luna")
+
+    responses = load_llm_settings()
+    assert responses.api_style == "responses"
+    assert responses.reasoning_effort == "xhigh"
+    assert responses.timeout_seconds == 240.0
+
+    monkeypatch.setenv("LLM_TIMEOUT_SECONDS", "300")
+    assert load_llm_settings().timeout_seconds == 300.0
+    monkeypatch.setenv("LLM_TIMEOUT_SECONDS", "not-a-number")
+    assert load_llm_settings().timeout_seconds == 240.0
+    monkeypatch.setenv("LLM_TIMEOUT_SECONDS", "0")
+    assert load_llm_settings().timeout_seconds == 240.0
+    monkeypatch.delenv("LLM_TIMEOUT_SECONDS")
+    monkeypatch.setenv("LLM_REASONING_EFFORT", "high")
+    explicit_effort = load_llm_settings()
+    assert explicit_effort.reasoning_effort == "high"
+    assert explicit_effort.timeout_seconds == 240.0
+
+    monkeypatch.delenv("LLM_REASONING_EFFORT")
+    monkeypatch.setenv("PAIKE_LLM_BASE_URL", "https://api.deepseek.com")
+    monkeypatch.setenv("PAIKE_LLM_MODEL", "deepseek-chat")
+    chat = load_llm_settings()
+    assert chat.api_style == "chat"
+    assert chat.reasoning_effort == ""
+    assert chat.timeout_seconds == 60.0
+    monkeypatch.setenv("LLM_TIMEOUT_SECONDS", "bad")
+    assert load_llm_settings().timeout_seconds == 60.0
+
+
+def test_default_transport_and_resolved_config_carry_reasoning_effort(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    _clear_llm_env(monkeypatch)
+    monkeypatch.setenv("PAIKE_LLM_API_KEY", "test-key")
+    monkeypatch.setenv("PAIKE_LLM_BASE_URL", "https://opencode.ai/zen/go/v1")
+    monkeypatch.setenv("PAIKE_LLM_MODEL", "gpt-5.6-luna")
+
+    from app.agent import resolve_llm_config
+
+    resolved = resolve_llm_config()
+    assert resolved.api_style == "responses"
+    assert resolved.reasoning_effort == "xhigh"
+    assert resolved.timeout_sec == 240.0
+
+    transport = _default_transport()
+    assert transport.api_style == "responses"
+    assert transport.reasoning_effort == "xhigh"
+    assert transport.timeout_sec == 240.0
+
+
 class FakeHTTPResponse:
     def __init__(self, payload: dict[str, Any], status_code: int = 200) -> None:
         self._payload = payload
@@ -1866,6 +2050,46 @@ def test_openai_compatible_transport_parses_chat_and_responses_tool_calls():
     )
     with pytest.raises(LLMClientError):
         no_key.complete(messages, tools=None)
+
+
+def test_openai_compatible_transport_passes_reasoning_effort_and_timeout_in_responses_payload():
+    payload = {
+        "status": "completed",
+        "output": [{
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "done"}],
+        }],
+    }
+    fake = FakeHTTPClient(payload)
+    transport = OpenAICompatibleTransport(
+        api_key="test-key",
+        base_url="https://llm.example/v1",
+        model="gpt-5.6-luna",
+        reasoning_effort="xhigh",
+        timeout_sec=240.0,
+        http_client=fake,
+    )
+    result = transport.complete([{"role": "user", "content": "排课"}])
+
+    assert result.content == "done"
+    assert transport.reasoning_effort == "xhigh"
+    request = fake.calls[0]
+    assert request["url"] == "https://llm.example/v1/responses"
+    assert request["json"]["reasoning"] == {"effort": "xhigh"}
+    assert request["timeout"] == 240.0
+
+    blank_fake = FakeHTTPClient(payload)
+    blank_transport = OpenAICompatibleTransport(
+        api_key="test-key",
+        base_url="https://llm.example/v1",
+        model="gpt-5.6-luna",
+        reasoning_effort="",
+        timeout_sec=5.0,
+        http_client=blank_fake,
+    )
+    blank_transport.complete([{"role": "user", "content": "排课"}])
+    assert "reasoning" not in blank_fake.calls[0]["json"]
 
 
 def test_scripted_llm_transport_supports_script_variants_and_records_calls():

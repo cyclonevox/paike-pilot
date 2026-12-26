@@ -19,6 +19,7 @@ from ..domain import (
     Settings,
     Teacher,
     TeacherId,
+    sanitize_validation_errors,
 )
 from .deps import AppServices, get_services
 
@@ -55,7 +56,9 @@ def update_settings(
         settings = Settings.model_validate(merged)
     except ValidationError as exc:
         raise DomainError(
-            "INVALID_PAYLOAD", "设置参数校验失败", {"errors": exc.errors()}
+            "INVALID_PAYLOAD",
+            "设置参数校验失败",
+            {"errors": sanitize_validation_errors(exc.errors(include_context=False))},
         ) from exc
     return services.command.update_settings(settings).model_dump(mode="json")
 

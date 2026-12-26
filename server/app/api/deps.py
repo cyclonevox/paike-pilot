@@ -36,6 +36,7 @@ def _default_transport() -> LLMTransport:
         model=settings.model,
         api_style=settings.api_style,
         timeout_sec=settings.timeout_seconds,
+        reasoning_effort=settings.reasoning_effort,
     )
 
 

@@ -27,6 +27,7 @@ from .models import (
     RuleId,
     Settings,
     TeacherId,
+    sanitize_validation_errors,
 )
 
 RuleSource = Literal["manual", "agent", "preset"]
@@ -252,10 +253,12 @@ def parse_rule(data: dict[str, Any] | str) -> Rule:
     try:
         return _RULE_ADAPTER.validate_python(raw)
     except ValidationError as e:
+        errors = sanitize_validation_errors(e.errors(include_context=False))
+        first_msg = errors[0]["msg"] if errors else str(e)
         raise DomainError(
             "INVALID_RULE",
-            f"规则校验失败：{e.errors()[0]['msg']}",
-            {"errors": e.errors()},
+            f"规则校验失败：{first_msg}",
+            {"errors": errors},
         ) from e
 
 

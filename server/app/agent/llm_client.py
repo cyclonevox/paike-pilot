@@ -45,6 +45,7 @@ class LLMConfig:
     model: str
     api_style: ApiStyle = "chat"
     timeout_sec: float = 60.0
+    reasoning_effort: str = ""
 
 
 def detect_api_style(model: str, base_url: str = "") -> ApiStyle:
@@ -60,6 +61,7 @@ def resolve_llm_config() -> LLMConfig:
         model=settings.model,
         api_style=settings.api_style,
         timeout_sec=settings.timeout_seconds,
+        reasoning_effort=settings.reasoning_effort,
     )
 
 
@@ -180,6 +182,7 @@ class OpenAICompatibleTransport:
         model: str | None = None,
         api_style: str = "auto",
         timeout_sec: float | None = None,
+        reasoning_effort: str | None = None,
         http_client: Any | None = None,
     ) -> None:
         resolved: LLMConfig | None = None
@@ -195,6 +198,12 @@ class OpenAICompatibleTransport:
         self.timeout_sec = float(
             timeout_sec if timeout_sec is not None else (resolved.timeout_sec if resolved else 60.0)
         )
+        raw_effort = (
+            reasoning_effort
+            if reasoning_effort is not None
+            else (resolved.reasoning_effort if resolved else "")
+        )
+        self.reasoning_effort = raw_effort.strip()
         style_env = app_config.env_first("PAIKE_LLM_API_STYLE", "LLM_API_STYLE").lower()
         if api_style in ("chat", "responses"):
             self.api_style: ApiStyle = api_style  # type: ignore[assignment]
@@ -323,6 +332,8 @@ class OpenAICompatibleTransport:
             "input": input_items,
             "stream": False,
         }
+        if self.reasoning_effort:
+            payload["reasoning"] = {"effort": self.reasoning_effort}
         if instructions:
             payload["instructions"] = instructions
         if tools:

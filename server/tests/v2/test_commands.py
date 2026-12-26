@@ -1,6 +1,7 @@
 """Wave 2 Track 2B tests: commands, queries, presets, verifier gate, and Excel I/O."""
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -657,6 +658,40 @@ def test_schedule_requires_injected_ports_and_prunes_history(env):
     with pytest.raises(DomainError) as exc:
         no_ports.run_schedule()
     assert exc.value.code == "SOLVER_UNAVAILABLE"
+
+
+def test_invalid_payload_errors_are_json_serializable(env):
+    with pytest.raises(DomainError) as settings_error:
+        env.cmd.apply_mutations([
+            Mutation(
+                op="update_settings",
+                payload={
+                    "days_per_week": 5,
+                    "periods_per_day": 8,
+                    "morning_periods": 9,
+                },
+                summary="非法设置",
+            )
+        ])
+    assert settings_error.value.code == "INVALID_PAYLOAD"
+    json.dumps(settings_error.value.details, ensure_ascii=False)
+    error = settings_error.value.details["errors"][0]
+    assert set(error) == {"loc", "msg", "type"}
+    assert "morning_periods" in error["msg"]
+
+    with pytest.raises(DomainError) as empty_field_error:
+        env.cmd.apply_mutations([
+            Mutation(
+                op="upsert_teacher",
+                payload={"id": "t_empty", "name": "   "},
+                summary="空姓名",
+            )
+        ])
+    assert empty_field_error.value.code == "INVALID_PAYLOAD"
+    json.dumps(empty_field_error.value.details, ensure_ascii=False)
+    field_error = empty_field_error.value.details["errors"][0]
+    assert set(field_error) == {"loc", "msg", "type"}
+    assert "name" in field_error["msg"]
 
 
 def test_save_and_get_agent_session(env):

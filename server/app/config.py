@@ -142,14 +142,15 @@ def load_llm_settings() -> LLMSettings:
         style = detect_api_style(model, base_url)
 
     raw_timeout = env_first("LLM_TIMEOUT_SECONDS")
-    timeout = 60.0
+    default_timeout = 240.0 if style == "responses" else 60.0
+    timeout = default_timeout
     if raw_timeout:
         try:
             timeout = float(raw_timeout)
         except ValueError:
-            timeout = 60.0
+            timeout = default_timeout
     if timeout <= 0:
-        timeout = 60.0
+        timeout = default_timeout
 
     effort = env_first("LLM_REASONING_EFFORT")
     if not effort and style == "responses":

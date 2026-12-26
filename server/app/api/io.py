@@ -8,6 +8,7 @@ from fastapi.responses import Response
 
 from ..domain import RunId
 from ..io import (
+    MAX_MASTER_WORKBOOK_BYTES,
     export_master_workbook,
     export_timetable_workbook,
     import_master_workbook,
@@ -39,7 +40,8 @@ async def import_master(
     replace_existing: bool = Query(False),
     services: AppServices = Depends(get_services),
 ) -> dict[str, Any]:
-    data = await file.read()
+    # 有界读取：最多多读 1 字节用于判定超限，避免把超大文件整体读入内存。
+    data = await file.read(MAX_MASTER_WORKBOOK_BYTES + 1)
     counts = import_master_workbook(
         data, services.command, replace_existing=replace_existing
     )

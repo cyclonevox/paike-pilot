@@ -22,6 +22,7 @@ from app.domain import (
     VerifyReport,
 )
 from app.io import (
+    MAX_MASTER_WORKBOOK_BYTES,
     export_master_workbook,
     export_timetable_workbook,
     import_master_workbook,
@@ -275,6 +276,20 @@ def test_import_validation_errors_include_sheet_and_row(env):
     assert exc_demand.value.details["row"] == 2
 
     # Validation failures happen before replace_existing wipes anything.
+    assert snapshot(env.q) == original
+
+
+def test_import_master_rejects_oversized_workbook(env):
+    seed_master(env.cmd)
+    original = snapshot(env.q)
+    oversized = b"0" * (MAX_MASTER_WORKBOOK_BYTES + 1)
+
+    with pytest.raises(DomainError) as exc:
+        import_master_workbook(oversized, env.cmd, replace_existing=True)
+
+    assert exc.value.code == "FILE_TOO_LARGE"
+    assert exc.value.details["max_bytes"] == MAX_MASTER_WORKBOOK_BYTES
+    assert "10MB" in exc.value.detail
     assert snapshot(env.q) == original
 
 

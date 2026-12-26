@@ -21,6 +21,7 @@ from ..domain.models import (
     RunId,
     Settings,
     Teacher,
+    sanitize_validation_errors,
 )
 from ..domain.ports import CommandPort, Mutation, MutationOp, QueryPort
 
@@ -32,6 +33,7 @@ HEADER_FONT = Font(bold=True)
 WRAP = Alignment(wrap_text=True, vertical="top")
 DAY_NAMES = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
 SETTING_KEYS = ("days_per_week", "periods_per_day", "morning_periods")
+MAX_MASTER_WORKBOOK_BYTES = 10 * 1024 * 1024
 
 
 # ---- shared workbook helpers ----
@@ -96,7 +98,9 @@ def _validate(model, data, sheet, rownum):
     try:
         return model.model_validate(data)
     except ValidationError as exc:
-        raise _excel_error(exc.errors()[0]["msg"], sheet, rownum, errors=exc.errors()) from exc
+        errors = sanitize_validation_errors(exc.errors(include_context=False))
+        msg = errors[0]["msg"] if errors else "参数校验失败"
+        raise _excel_error(msg, sheet, rownum, errors=errors) from exc
 
 
 def _to_int(value, sheet, rownum, field) -> int:
@@ -220,7 +224,9 @@ def _parse_settings(wb, command) -> Settings | None:
     try:
         return Settings(**{**base.model_dump(), **values})
     except ValidationError as exc:
-        raise _excel_error(f"设置无效：{exc.errors()[0]['msg']}", SHEET_SETTINGS) from exc
+        errors = sanitize_validation_errors(exc.errors(include_context=False))
+        msg = errors[0]["msg"] if errors else "参数校验失败"
+        raise _excel_error(f"设置无效：{msg}", SHEET_SETTINGS, errors=errors) from exc
 
 
 def _parse_simple(wb, sheet, cls, fields, int_fields=()) -> list[tuple[int, Any]]:
@@ -293,6 +299,12 @@ def _existing_ids(command, replace_existing) -> dict[str, set[str]]:
 def import_master_workbook(
     data: bytes, command: CommandPort, *, replace_existing: bool = False,
 ) -> dict[str, int]:
+    if len(data) > MAX_MASTER_WORKBOOK_BYTES:
+        raise DomainError(
+            "FILE_TOO_LARGE",
+            f"Excel 文件超过大小上限（{MAX_MASTER_WORKBOOK_BYTES // (1024 * 1024)}MB）",
+            {"max_bytes": MAX_MASTER_WORKBOOK_BYTES},
+        )
     try:
         wb = load_workbook(io.BytesIO(data), data_only=True)
     except Exception as exc:

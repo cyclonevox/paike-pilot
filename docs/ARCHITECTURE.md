@@ -101,13 +101,17 @@ L0 常识包 `build_default_school_presets()` 全为 `source=preset, hard=False`
   - 大面积扰动（`churn_warning`）与缺排/冲突强制附加 warnings；
   - 缓存/强制沙箱试算，独立校验未通过拦截提案；
   - 无解或 PARTIAL 时调用冲突诊断暴露 `conflict_rule_ids/conflict_notes`，严禁静默删课；
-  - `approve` 才原子落库（可选自动重排生成新版本），`reject` 记录理由不写库。
+  - `approve` 才原子落库（可选自动重排生成新版本），`reject` 记录理由不写库；
+    生成提案时的 `base_run_id` 与当前版本不一致时返回 `STALE_PROPOSAL`（409）且不落库；
+    自动重排失败时变更已落库但当前课表不更新，`ApprovalResult.schedule_error` 与 `summary`
+    显式标记失败并提示人工诊断/回滚。
 
 ## 7. API 契约（/api/v2 前缀 + /healthz）
 
 错误统一包裹：`{"code": "...", "detail": "...", "details": {...}}`；
 状态映射：`INVALID_*`/校验错 422、`*_NOT_FOUND`/`NO_SCHEDULE` 404、
-`CONSTRAINT_VIOLATION`/`VERIFICATION_FAILED`/`SCHEDULE_INFEASIBLE` 409、`CONFIRM_REQUIRED` 等 400。
+`CONSTRAINT_VIOLATION`/`VERIFICATION_FAILED`/`SCHEDULE_INFEASIBLE`/`STALE_PROPOSAL` 409、
+`FILE_TOO_LARGE` 413、`CONFIRM_REQUIRED` 等 400。
 
 | 分组 | 端点 |
 |---|---|
@@ -119,14 +123,15 @@ L0 常识包 `build_default_school_presets()` 全为 `source=preset, hard=False`
 | 健康 | `GET /healthz`（脱敏 LLM provider/model） |
 
 `POST /io/master.xlsx`：multipart `file` + query `replace_existing`（默认 false）；
-工作簿 sheet：Settings / Teachers / Classes / Courses / ResourcePools / Events。
+上传文件上限 10MB；工作簿 sheet：Settings / Teachers / Classes / Courses / ResourcePools / Events。
 
 ## 8. 配置与凭据
 
 `server/app/config.py` 统一管理：`PAIKE_DATA_DIR`（默认 `server/data`，DB `paike_v2.db`）、
 `PAIKE_CORS_ORIGINS`、LLM 配置与 OpenCode 凭据发现。显式环境变量 `PAIKE_LLM_*`
 （兼容 `DEEPSEEK_*` / `OPENAI_*`）优先；否则读取 `~/.local/share/opencode/auth.json`
-（Zen 优先，其次 Go）。Key 不出后端，`/healthz` 不返回 Key。
+（Zen 优先，其次 Go）。Responses API 默认 `LLM_REASONING_EFFORT=xhigh` 且超时 240s
+（显式 `LLM_TIMEOUT_SECONDS` 优先），其他模型默认 60s。Key 不出后端，`/healthz` 不返回 Key。
 
 ## 9. 目录与演进
 

@@ -22,6 +22,7 @@ from ..domain.models import (
     SolveResult,
     Teacher,
     TeacherId,
+    sanitize_validation_errors,
 )
 from ..domain.ports import (
     AgentSessionRecord,
@@ -64,7 +65,9 @@ def _parse_model(op: str, cls: Any, payload: dict[str, Any]) -> Any:
     try:
         return cls.model_validate(payload)
     except ValidationError as exc:
-        raise _invalid_payload(op, exc.errors()) from exc
+        raise _invalid_payload(
+            op, sanitize_validation_errors(exc.errors(include_context=False))
+        ) from exc
 
 
 class SQLiteCommandService:
@@ -235,7 +238,9 @@ class SQLiteCommandService:
         try:
             settings = Settings.model_validate(raw)
         except ValidationError as exc:
-            raise _invalid_payload(op, exc.errors()) from exc
+            raise _invalid_payload(
+                op, sanitize_validation_errors(exc.errors(include_context=False))
+            ) from exc
         roster.update_settings(conn, settings)
 
 

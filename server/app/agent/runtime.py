@@ -40,6 +40,14 @@ _MessageList = list[dict[str, Any]]
 _ToolCallTuple = tuple[str, str, dict[str, Any]]
 
 
+def _schedule_failure_summary(applied_count: int, error: dict[str, Any]) -> str:
+    return (
+        f"已应用 {applied_count} 项变更，但自动重排失败"
+        f"（{error.get('code', 'SCHEDULE_FAILED')}）：{error.get('detail', '')}。"
+        "变更已落库，当前课表未更新；请人工诊断冲突后重新排课，或手工回滚本次变更。"
+    )
+
+
 class AgentRuntime:
     """ReAct 工具循环 Agent：只读查询 → 沙箱试算 → 人审批中断 → 原子落库。"""
 
@@ -279,6 +287,20 @@ class AgentRuntime:
                 summary="当前没有待审批的提案。",
             )
         proposal = session.pending_proposal
+        current_run = self.query_port.get_current_run()
+        current_run_id = current_run.run_id if current_run is not None else None
+        if current_run_id != proposal.base_run_id:
+            raise DomainError(
+                "STALE_PROPOSAL",
+                "提案已过期：生成时的基准课表版本为 "
+                f"{proposal.base_run_id or '无'}，当前版本为 {current_run_id or '无'}；"
+                "请拒绝该提案后重新生成。",
+                {
+                    "proposal_id": proposal.proposal_id,
+                    "base_run_id": proposal.base_run_id,
+                    "current_run_id": current_run_id,
+                },
+            )
         try:
             applied_count = int(
                 self.command_port.apply_mutations(proposal.mutations)
@@ -295,14 +317,19 @@ class AgentRuntime:
 
         run_id: RunId | None = None
         diff = None
+        schedule_error: dict[str, Any] | None = None
         if proposal.auto_run_schedule:
             try:
                 record, solve_result = self.command_port.run_schedule(
                     base_run_id=proposal.base_run_id,
                     note=f"agent proposal {proposal.proposal_id}",
                 )
+            except DomainError as exc:
+                schedule_error = exc.to_dict()
+                summary = _schedule_failure_summary(applied_count, schedule_error)
             except Exception as exc:
-                summary = f"已应用 {applied_count} 项变更，但自动重排失败：{exc}"
+                schedule_error = {"code": "SCHEDULE_FAILED", "detail": str(exc)}
+                summary = _schedule_failure_summary(applied_count, schedule_error)
             else:
                 run_id = record.run_id
                 diff = record.diff or solve_result.diff
@@ -321,6 +348,7 @@ class AgentRuntime:
             status="idle",
             summary=summary,
             diff=diff,
+            schedule_error=schedule_error,
         )
 
     def reject(self, session_id: SessionId, reason: str = "") -> AgentTurnResponse:

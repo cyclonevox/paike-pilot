@@ -5,6 +5,7 @@ import io
 from pathlib import Path
 
 from app.agent import ScriptedLLMTransport
+from app.io import MAX_MASTER_WORKBOOK_BYTES
 from app.main import create_app
 from fastapi.testclient import TestClient
 from openpyxl import load_workbook
@@ -318,3 +319,88 @@ def test_api_error_envelope_and_crud_edges(tmp_path: Path) -> None:
         assert health.status_code == 200
         assert health.json()["status"] == "ok"
         assert "api_key" not in health.json()["llm"]
+
+
+def test_settings_validation_error_returns_422_json(tmp_path: Path) -> None:
+    with TestClient(
+        create_app(tmp_path / "settings_errors.db", llm_transport=ScriptedLLMTransport([]))
+    ) as client:
+        response = client.put(
+            "/api/v2/settings",
+            json={"periods_per_day": 8, "morning_periods": 9},
+        )
+        assert response.status_code == 422, response.text
+        body = response.json()
+        assert body["code"] == "INVALID_PAYLOAD"
+        errors = body["details"]["errors"]
+        assert errors and set(errors[0]) == {"loc", "msg", "type"}
+        assert "morning_periods" in errors[0]["msg"]
+
+
+def test_stale_proposal_approve_returns_409_without_applying(tmp_path: Path) -> None:
+    agent_proposal = {
+        "summary": "新增一条软规则",
+        "mutations": [{
+            "op": "upsert_rule",
+            "payload": {
+                "id": "r_agent_stale",
+                "kind": "availability",
+                "selector": {"teacher_ids": ["t1"]},
+                "slots": {"days": [5], "periods": [7, 8]},
+                "hard": False,
+                "weight": 5,
+                "enabled": True,
+                "source": "agent",
+                "note": "张老师周五最后两节尽量不排",
+            },
+            "summary": "软偏好",
+        }],
+    }
+    transport = ScriptedLLMTransport([
+        {"tool": "propose_changes", "arguments": agent_proposal},
+    ])
+    with TestClient(
+        create_app(tmp_path / "stale_e2e.db", llm_transport=transport)
+    ) as client:
+        _seed_roster_and_events(client)
+        first = _post(client, "/api/v2/schedule/run", {"note": "首版"}, expected=200)
+        message = client.post(
+            "/api/v2/agent/sessions/sess_stale/message",
+            json={"message": "加一条软偏好规则"},
+        )
+        assert message.status_code == 200, message.text
+        proposal = message.json()["proposal"]
+        assert proposal["base_run_id"] == first["run"]["run_id"]
+
+        second = _post(client, "/api/v2/schedule/run", {"note": "新版本"}, expected=200)
+        assert second["run"]["run_id"] != first["run"]["run_id"]
+
+        stale = client.post("/api/v2/agent/sessions/sess_stale/approve")
+        assert stale.status_code == 409, stale.text
+        body = stale.json()
+        assert body["code"] == "STALE_PROPOSAL"
+        assert body["details"] == {
+            "proposal_id": proposal["proposal_id"],
+            "base_run_id": first["run"]["run_id"],
+            "current_run_id": second["run"]["run_id"],
+        }
+        rule_ids = {rule["id"] for rule in client.get("/api/v2/rules").json()}
+        assert "r_agent_stale" not in rule_ids
+        session = client.get("/api/v2/agent/sessions/sess_stale").json()
+        assert session["status"] == "waiting_approval"
+        assert session["pending_proposal"]["proposal_id"] == proposal["proposal_id"]
+
+
+def test_master_import_rejects_oversized_upload(tmp_path: Path) -> None:
+    with TestClient(
+        create_app(tmp_path / "upload_limit.db", llm_transport=ScriptedLLMTransport([]))
+    ) as client:
+        oversized = b"P" * (MAX_MASTER_WORKBOOK_BYTES + 1)
+        response = client.post(
+            "/api/v2/io/master.xlsx",
+            files={"file": ("huge.xlsx", oversized, XLSX_MIME)},
+        )
+        assert response.status_code == 413, response.text
+        body = response.json()
+        assert body["code"] == "FILE_TOO_LARGE"
+        assert body["details"]["max_bytes"] == MAX_MASTER_WORKBOOK_BYTES

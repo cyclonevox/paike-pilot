@@ -28,6 +28,7 @@ from .models import (
     UnplacedItem,
     VerifyReport,
     Violation,
+    sanitize_validation_errors,
 )
 from .ports import (
     AgentSessionRecord,
@@ -131,4 +132,5 @@ __all__ = [
     "dump_rule_json",
     "parse_rule",
     "parse_rules",
+    "sanitize_validation_errors",
 ]

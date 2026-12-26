@@ -152,6 +152,7 @@ class ApprovalResult(_FrozenDTO):
     status: str = ""
     summary: str = ""
     diff: ScheduleDiff | None = None
+    schedule_error: dict[str, Any] | None = None
 
 
 # ---- Unified LLM Function-Calling Protocol ----

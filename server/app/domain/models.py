@@ -4,6 +4,7 @@ Pure Pydantic v2 value objects with zero dependency on FastAPI, SQLite, or OR-To
 """
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping
 from typing import Any, Literal, NewType, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -48,6 +49,28 @@ def _require_non_empty(value: str, field_name: str) -> str:
     if not cleaned:
         raise ValueError(f"{field_name} 不能为空")
     return cleaned
+
+
+def sanitize_validation_errors(
+    errors: Iterable[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """把 Pydantic v2 校验错误清洗为稳定、可 JSON 序列化的字段。
+
+    自定义 validator 抛 ValueError 时，v2 的 ``exc.errors()`` 会附带
+    ``ctx={"error": ValueError(...)}``，直接写入 HTTP 响应会触发序列化异常；
+    这里统一保留 loc/msg/type，与 FastAPI 请求校验错误信封保持一致。
+    """
+    sanitized: list[dict[str, Any]] = []
+    for err in errors:
+        raw_loc = err.get("loc") or ()
+        sanitized.append(
+            {
+                "loc": [str(part) for part in raw_loc],
+                "msg": str(err.get("msg", "参数错误")),
+                "type": str(err.get("type", "value_error")),
+            }
+        )
+    return sanitized
 
 
 class _FrozenModel(BaseModel):
