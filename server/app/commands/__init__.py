@@ -33,7 +33,11 @@ from ..domain.ports import (
     unwrap_mutation_payload,
 )
 from ..domain.rules import Rule
-from ..domain.semantics import extract_target_id, parse_strict_bool
+from ..domain.semantics import (
+    extract_target_id,
+    parse_strict_bool,
+    prepare_upsert_payload,
+)
 from ..infra import connect_v2, get_settings, init_v2_db
 from ..queries.views import SQLiteQueryService
 from . import roster
@@ -50,26 +54,6 @@ def _invalid_payload(op: str, errors: Any) -> DomainError:
         f"{op} 参数校验失败：{msg}",
         {"errors": error_list},
     )
-
-
-_UPSERT_TARGET_KEYS: dict[str, str] = {
-    "upsert_teacher": "teacher_id",
-    "upsert_class": "class_id",
-    "upsert_course": "course_id",
-    "upsert_resource_pool": "pool_id",
-    "upsert_event": "event_id",
-    "upsert_rule": "rule_id",
-}
-
-
-def _prepare_upsert_payload(op: str, payload: dict[str, Any]) -> dict[str, Any]:
-    raw = dict(unwrap_mutation_payload(op, dict(payload)))
-    typed_key = _UPSERT_TARGET_KEYS.get(op)
-    if typed_key is not None and typed_key in raw:
-        target_id = extract_target_id(raw, typed_key)
-        raw = {k: v for k, v in raw.items() if k != typed_key}
-        raw["id"] = target_id
-    return raw
 
 
 def _parse_model(op: str, cls: Any, payload: dict[str, Any]) -> Any:
@@ -216,7 +200,7 @@ class SQLiteCommandService:
         elif op == "upsert_teacher":
             roster.upsert_teacher(
                 conn,
-                _parse_model(op, Teacher, _prepare_upsert_payload(op, payload)),
+                _parse_model(op, Teacher, prepare_upsert_payload(op, payload)),
             )
         elif op == "delete_teacher":
             teacher_id = TeacherId(extract_target_id(payload, "teacher_id"))
@@ -224,7 +208,7 @@ class SQLiteCommandService:
         elif op == "upsert_class":
             roster.upsert_class(
                 conn,
-                _parse_model(op, ClassGroup, _prepare_upsert_payload(op, payload)),
+                _parse_model(op, ClassGroup, prepare_upsert_payload(op, payload)),
             )
         elif op == "delete_class":
             class_id = ClassId(extract_target_id(payload, "class_id"))
@@ -232,7 +216,7 @@ class SQLiteCommandService:
         elif op == "upsert_course":
             roster.upsert_course(
                 conn,
-                _parse_model(op, Course, _prepare_upsert_payload(op, payload)),
+                _parse_model(op, Course, prepare_upsert_payload(op, payload)),
             )
         elif op == "delete_course":
             course_id = CourseId(extract_target_id(payload, "course_id"))
@@ -240,7 +224,7 @@ class SQLiteCommandService:
         elif op == "upsert_resource_pool":
             roster.upsert_resource_pool(
                 conn,
-                _parse_model(op, ResourcePool, _prepare_upsert_payload(op, payload)),
+                _parse_model(op, ResourcePool, prepare_upsert_payload(op, payload)),
             )
         elif op == "delete_resource_pool":
             pool_id = ResourcePoolId(extract_target_id(payload, "pool_id"))
@@ -248,13 +232,13 @@ class SQLiteCommandService:
         elif op == "upsert_event":
             roster.upsert_event(
                 conn,
-                _parse_model(op, Event, _prepare_upsert_payload(op, payload)),
+                _parse_model(op, Event, prepare_upsert_payload(op, payload)),
             )
         elif op == "delete_event":
             event_id = EventId(extract_target_id(payload, "event_id"))
             roster.delete_event(conn, event_id)
         elif op == "upsert_rule":
-            rule_ops.upsert_rule(conn, _prepare_upsert_payload(op, payload))
+            rule_ops.upsert_rule(conn, prepare_upsert_payload(op, payload))
         elif op == "toggle_rule":
             rule_id = RuleId(extract_target_id(payload, "rule_id"))
             enabled = parse_strict_bool(payload, "enabled", required=True)

@@ -895,3 +895,16 @@ def test_save_and_get_agent_session(env):
     assert loaded.status == "completed"
     assert loaded.pending_proposal is None
     assert env.q.get_session("sess_missing") is None
+
+
+def test_run_schedule_passes_through_unknown_and_model_invalid(env):
+    for status, expected_code in (
+        ("UNKNOWN", "SOLVER_UNKNOWN"),
+        ("MODEL_INVALID", "SOLVER_MODEL_INVALID"),
+    ):
+        env.solver.result = make_result([], [], status=status)
+        with pytest.raises(DomainError) as exc:
+            env.cmd.run_schedule()
+        assert exc.value.code == expected_code
+        assert exc.value.details["solver_status"] == status
+        assert env.q.list_runs() == []

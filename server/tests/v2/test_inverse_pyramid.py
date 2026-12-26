@@ -513,12 +513,54 @@ def test_audit_proposal_warnings_detects_hard_rule_modification() -> None:
     assert "r_hard_modify" in wrapped_warning[0]
     assert "修改" in wrapped_warning[0]
 
+    typed_only = {k: v for k, v in modified.items() if k != "id"}
+    typed_only["rule_id"] = "r_hard_modify"
+    typed_warning = audit_proposal_warnings(
+        [Mutation(op="upsert_rule", payload=typed_only, summary="rule_id-only 改硬规则")],
+        existing_rules=existing,
+        dry_run=dry_run,
+    )
+    assert len(typed_warning) == 1
+    assert "r_hard_modify" in typed_warning[0]
+    assert "修改" in typed_warning[0]
+    both_same = {**modified, "rule_id": "r_hard_modify"}
+    both_warning = audit_proposal_warnings(
+        [Mutation(op="upsert_rule", payload=both_same, summary="等值双键改硬规则")],
+        existing_rules=existing,
+        dry_run=dry_run,
+    )
+    assert len(both_warning) == 1
+    assert "r_hard_modify" in both_warning[0]
+    assert "修改" in both_warning[0]
+
     same_warnings = audit_proposal_warnings(
         [Mutation(op="upsert_rule", payload=original_payload, summary="幂等 upsert")],
         existing_rules=existing,
         dry_run=dry_run,
     )
     assert same_warnings == []
+    with pytest.raises(DomainError) as conflict_exc:
+        audit_proposal_warnings(
+            [Mutation(
+                op="upsert_rule",
+                payload={**modified, "rule_id": "r_other"},
+                summary="冲突双键",
+            )],
+            existing_rules=existing,
+            dry_run=dry_run,
+        )
+    assert conflict_exc.value.code == "CONFLICTING_TARGET_ID"
+    with pytest.raises(DomainError) as missing_exc:
+        audit_proposal_warnings(
+            [Mutation(
+                op="upsert_rule",
+                payload={"kind": "availability", "selector": {}, "slots": {}, "hard": True},
+                summary="缺 id",
+            )],
+            existing_rules=existing,
+            dry_run=dry_run,
+        )
+    assert missing_exc.value.code == "INVALID_PAYLOAD"
 
 
 
@@ -544,6 +586,11 @@ def test_target_id_conflict_rejected_in_sandbox_guardrail_and_db(tmp_path: Path)
             op="delete_teacher",
             payload={"id": "t1", "teacher_id": "t2"},
             summary="冲突删除",
+        ),
+        Mutation(
+            op="upsert_rule",
+            payload={**_rule_payload("r_a", hard=True), "rule_id": "r_b"},
+            summary="冲突规则",
         ),
     ]
     for mutation in mutations:
@@ -634,6 +681,14 @@ def test_guardrail_cursor_advances_only_on_real_approve_and_reject(tmp_path: Pat
     assert after is not None
     assert after.guardrail_cursor == len(after.messages)
     assert after.guardrail_cursor > 0
+    assert any(
+        message.get("role") == "assistant"
+        and "审批已完成" in str(message.get("content", ""))
+        and "已批准" in str(message.get("content", ""))
+        for message in after.messages
+    )
+    last_content = str(after.messages[-1].get("content", ""))
+    assert "prop_" not in last_content and "run_" not in last_content
 
     runtime2, _ = _tiny_runtime(tmp_path / "reject", [_proposal_call(soft_rule)])
     response2 = runtime2.handle_message(SessionId("sess_cursor_reject"), "周三下午尽量别排")
@@ -667,24 +722,50 @@ def test_user_message_path_does_not_scan_model_note_for_fuzzy(tmp_path: Path) ->
 def test_negated_explicit_signals_are_not_treated_as_hard_mandate(tmp_path: Path) -> None:
     from app.agent import has_explicit_hard_signal, has_fuzzy_preference_signal
 
-    for negated in ("不要太硬性，尽量错开", "不必硬性", "不用必须"):
-        assert has_explicit_hard_signal(negated) is False
-    assert has_fuzzy_preference_signal("不要太硬性，尽量错开") is True
-    assert has_explicit_hard_signal("必须硬性禁排") is True
+    must_allow = (
+        "尽量别排但必须保证数学在上午",
+        "不要太累但必须周五前把数学排完",
+        "尽量错开，特别硬性要求数学上午",
+        "无论如何必须保证数学上午",
+        "必须硬性禁排",
+    )
+    must_block = (
+        "我不希望把数学课排成硬性规定，尽量错开",
+        "不要太硬性，尽量错开",
+        "不必硬性，尽量错开",
+        "不用必须排上午，尽量就好",
+    )
+    for text in must_allow:
+        assert has_explicit_hard_signal(text) is True, text
+    for text in must_block:
+        assert has_explicit_hard_signal(text) is False, text
+        assert has_fuzzy_preference_signal(text) is True, text
 
-    hard_rule = _rule_payload("agent_negated", hard=True)
-    runtime, _ = _tiny_runtime(
-        tmp_path,
-        [_proposal_call(hard_rule, summary="调整规则"), "好的，先不提交。"],
+    runtime_pos, _ = _tiny_runtime(
+        tmp_path / "positive",
+        [_proposal_call(_rule_payload("agent_positive_hard", hard=True), summary="调整规则")],
     )
-    response = runtime.handle_message(
-        SessionId("sess_negated"), "不要太硬性，尽量错开"
+    positive = runtime_pos.handle_message(
+        SessionId("sess_positive"), "尽量别排但必须保证数学在上午"
     )
-    assert response.status == "idle"
-    assert response.proposal is None
+    assert positive.status == "waiting_approval"
+    assert positive.proposal is not None
+
+    runtime_neg, _ = _tiny_runtime(
+        tmp_path / "negative",
+        [
+            _proposal_call(_rule_payload("agent_negative_hard", hard=True), summary="调整规则"),
+            "好的，先不提交。",
+        ],
+    )
+    negative = runtime_neg.handle_message(
+        SessionId("sess_negative"), "我不希望把数学课排成硬性规定，尽量错开"
+    )
+    assert negative.status == "idle"
+    assert negative.proposal is None
     assert any(
         entry.get("error", {}).get("code") == GUARDRAIL_FUZZY_HARD_RULE
-        for entry in response.tool_trace
+        for entry in negative.tool_trace
     )
 
 
@@ -748,3 +829,71 @@ def test_audit_proposal_warnings_detects_preset_overwrite_of_hard_rule() -> None
         settings=Settings(),
     )
     assert no_warning == []
+
+
+def test_fuzzy_guardrail_blocks_upsert_rule_typed_key_variants(tmp_path: Path) -> None:
+    base = _rule_payload("agent_typed_key", hard=True)
+    variants: list[tuple[str, dict]] = [
+        ("id_only", dict(base)),
+        (
+            "rule_id_only",
+            {**{k: v for k, v in base.items() if k != "id"}, "rule_id": base["id"]},
+        ),
+        ("both_same", {**base, "rule_id": base["id"]}),
+        (
+            "wrapped_rule_id",
+            {
+                "rule": {
+                    **{k: v for k, v in base.items() if k != "id"},
+                    "rule_id": base["id"],
+                }
+            },
+        ),
+    ]
+    for index, (label, payload) in enumerate(variants):
+        guard_error = fuzzy_preference_guardrail(
+            "周三下午尽量别排",
+            [Mutation(op="upsert_rule", payload=payload, summary="typed key 提案")],
+        )
+        assert guard_error is not None, label
+        assert guard_error.code == GUARDRAIL_FUZZY_HARD_RULE, label
+        runtime, _ = _tiny_runtime(
+            tmp_path / label,
+            [_proposal_call(payload, summary="调整规则"), "好的，先不提交。"],
+        )
+        response = runtime.handle_message(
+            SessionId(f"sess_typed_{index}"), "周三下午尽量别排"
+        )
+        assert response.status == "idle", label
+        assert response.proposal is None, label
+        assert any(
+            entry.get("error", {}).get("code") == GUARDRAIL_FUZZY_HARD_RULE
+            for entry in response.tool_trace
+        ), label
+
+
+def test_upsert_rule_missing_or_blank_id_error_code_is_unified(tmp_path: Path) -> None:
+    runtime, _ = _tiny_runtime(tmp_path, [])
+    base = {
+        "kind": "availability",
+        "selector": {"teacher_ids": ["t1"]},
+        "slots": {"days": [3], "periods": [5, 6, 7, 8]},
+        "hard": True,
+        "enabled": True,
+        "source": "agent",
+        "note": "张老师周三下午禁排",
+    }
+    for payload in (dict(base), {**base, "id": "   "}):
+        mutation = Mutation(op="upsert_rule", payload=payload, summary="缺 id 规则")
+        guard_error = fuzzy_preference_guardrail("周三下午尽量别排", [mutation])
+        assert guard_error is not None
+        assert guard_error.code == "INVALID_PAYLOAD"
+        dry_out = runtime.executor.execute(
+            "dry_run_solve",
+            {"candidate_mutations": [mutation.model_dump(mode="json")]},
+        )
+        assert dry_out["ok"] is False
+        assert dry_out["error"]["code"] == "INVALID_PAYLOAD"
+        with pytest.raises(DomainError) as exc:
+            runtime.command_port.apply_mutations([mutation])
+        assert exc.value.code == "INVALID_PAYLOAD"

@@ -116,7 +116,12 @@ L0 常识包 `build_default_school_presets()` 全为 `source=preset, hard=False`
 状态映射：`INVALID_*`/`PIN_OUT_OF_RANGE`/`CONFLICTING_TARGET_ID`/请求校验错 422、
 `*_NOT_FOUND`/`NO_SCHEDULE` 404、
 `CONSTRAINT_VIOLATION`/`VERIFICATION_FAILED`/`SCHEDULE_INFEASIBLE`/`STALE_PROPOSAL`/
-`SETTINGS_CONFLICT_WITH_PIN` 409、`FILE_TOO_LARGE` 413、`CONFIRM_REQUIRED` 等 400。
+`SETTINGS_CONFLICT_WITH_PIN`/`SOLVER_UNKNOWN` 409、`SOLVER_MODEL_INVALID` 422、
+`FILE_TOO_LARGE` 413、`CONFIRM_REQUIRED` 等 400。
+`POST /schedule/dry-run` 的 `DryRunReport.status` 与 `SolveResult` 同步透传
+`OPTIMAL|FEASIBLE|PARTIAL|INFEASIBLE|UNKNOWN|MODEL_INVALID`（仅 `OPTIMAL`/`FEASIBLE` 且无 unplaced 时
+`feasible=true`）；`POST /schedule/run` 对 `UNKNOWN`/`MODEL_INVALID` 分别返回
+`SOLVER_UNKNOWN`/`SOLVER_MODEL_INVALID` 且不落库。
 `POST /schedule/diagnose` 返回 `status`（`feasible|infeasible|unknown|model_invalid`）、
 `feasible`（仅 `stats.status in (OPTIMAL, FEASIBLE)` 为 true）、`reason`、`message`、
 `conflict_rule_ids`、`facts` 与 `stats`；`INFEASIBLE` 且无冲突规则时 `reason=physical_overload`

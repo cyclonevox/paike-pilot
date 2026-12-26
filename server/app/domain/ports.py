@@ -115,7 +115,9 @@ def unwrap_mutation_payload(op: str, payload: Mapping[str, Any]) -> dict[str, An
 class DryRunReport(_FrozenDTO):
     """Sandbox solve + verification preview shown to the user before commit."""
     feasible: bool
-    status: Literal["OPTIMAL", "FEASIBLE", "PARTIAL", "INFEASIBLE"]
+    status: Literal[
+        "OPTIMAL", "FEASIBLE", "PARTIAL", "INFEASIBLE", "UNKNOWN", "MODEL_INVALID"
+    ]
     placed_count: int = Field(default=0, ge=0)
     unplaced: list[UnplacedItem] = Field(default_factory=list)
     conflict_rule_ids: list[str] = Field(default_factory=list)

@@ -7,6 +7,7 @@ from typing import Any
 from app.agent import ScriptedLLMTransport, apply_mutations_to_snapshot
 from app.commands import SQLiteCommandService
 from app.domain import (
+    AvailabilityRule,
     ClassGroup,
     Course,
     DomainError,
@@ -18,6 +19,8 @@ from app.domain import (
     Rule,
     SequenceRule,
     Settings,
+    SlotSelector,
+    SolveResult,
     SolveStats,
     Teacher,
     parse_rule,
@@ -716,7 +719,7 @@ def test_parity_target_id_conflicts_and_strict_booleans(tmp_path: Path) -> None:
         )],
         "CONFLICTING_TARGET_ID",
     )
-    for bad_enabled in ("false", 0, 1):
+    for bad_enabled in ("false", 0, 1, "true", None):
         _assert_parity_error(
             cmd,
             q,
@@ -727,7 +730,7 @@ def test_parity_target_id_conflicts_and_strict_booleans(tmp_path: Path) -> None:
             )],
             "INVALID_PAYLOAD",
         )
-    for bad_overwrite in ("true", 0, 1):
+    for bad_overwrite in ("true", 0, 1, "false", None):
         _assert_parity_error(
             cmd,
             q,
@@ -865,3 +868,254 @@ def test_cascade_helpers_are_pure_and_never_mutate_input_mapping() -> None:
     by_pool = cascade_remove_pool_demand(original, "p2")
     assert original["ev1"].resource_demands == {"p1": 1, "p2": 1}
     assert by_pool["ev1"].resource_demands == {"p1": 1}
+
+
+def test_diagnose_block_rule_feasible_boundaries(tmp_path: Path) -> None:
+    settings = Settings(days_per_week=1, periods_per_day=3, morning_periods=1)
+    ev = Event(
+        id="ev1",
+        course_id="co1",
+        class_ids=("c1",),
+        teacher_ids=("t1",),
+        weekly_count=2,
+    )
+    blk2 = SequenceRule(
+        id="blk2",
+        mode="block",
+        selector=EventSelector(event_ids=("ev1",)),
+        size=2,
+        min_blocks=1,
+        hard=True,
+        source="manual",
+    )
+    no_p1 = AvailabilityRule(
+        id="no_p1",
+        selector=EventSelector(event_ids=("ev1",)),
+        slots=SlotSelector(periods=(1,)),
+        hard=True,
+        source="manual",
+    )
+    result = solve(
+        [ev], [blk2, no_p1], settings, allow_partial=False, time_limit_sec=5.0
+    )
+    assert result.status == "OPTIMAL"
+    assert len(result.placements) == 2
+    core, stats = diagnose_conflicts(
+        [ev], [blk2, no_p1], settings, time_limit_sec=5.0
+    )
+    assert core == []
+    assert stats.status in ("OPTIMAL", "FEASIBLE")
+
+    with TestClient(
+        create_app(
+            tmp_path / "diag_block_1x3.db", llm_transport=ScriptedLLMTransport([])
+        )
+    ) as client:
+        res = client.put(
+            "/api/v2/settings",
+            json={"days_per_week": 1, "periods_per_day": 3, "morning_periods": 1},
+        )
+        assert res.status_code == 200, res.text
+        _seed_api_minimal(client)
+        _post_json(client, "/api/v2/rules", {
+            "id": "blk2",
+            "kind": "sequence",
+            "mode": "block",
+            "selector": {"event_ids": ["ev1"]},
+            "size": 2,
+            "min_blocks": 1,
+            "hard": True,
+            "source": "manual",
+            "note": "两节连堂",
+        })
+        _post_json(client, "/api/v2/rules", {
+            "id": "no_p1",
+            "kind": "availability",
+            "selector": {"event_ids": ["ev1"]},
+            "slots": {"days": None, "periods": [1]},
+            "hard": True,
+            "source": "manual",
+            "note": "禁第1节",
+        })
+        diag = client.post("/api/v2/schedule/diagnose", json={})
+        assert diag.status_code == 200, diag.text
+        body = diag.json()
+        assert body["feasible"] is True
+        assert body["status"] == "feasible"
+        assert body["conflict_rule_ids"] == []
+        run = client.post("/api/v2/schedule/run", json={})
+        assert run.status_code == 200, run.text
+        assert run.json()["run"]["status"] == "OPTIMAL"
+        assert run.json()["run"]["placed"] == 2
+
+    settings_full = Settings()
+    ev_day = Event(
+        id="ev_day",
+        course_id="co1",
+        class_ids=("c1",),
+        teacher_ids=("t1",),
+        weekly_count=8,
+    )
+    blk8 = SequenceRule(
+        id="whole_day_block",
+        mode="block",
+        selector=EventSelector(event_ids=("ev_day",)),
+        size=8,
+        min_blocks=1,
+        hard=True,
+        source="manual",
+    )
+    day_result = solve(
+        [ev_day], [blk8], settings_full, allow_partial=False, time_limit_sec=5.0
+    )
+    assert day_result.status == "OPTIMAL"
+    assert len(day_result.placements) == 8
+    day_core, day_stats = diagnose_conflicts(
+        [ev_day], [blk8], settings_full, time_limit_sec=5.0
+    )
+    assert day_core == []
+    assert day_stats.status in ("OPTIMAL", "FEASIBLE")
+
+    with TestClient(
+        create_app(
+            tmp_path / "diag_block_8x8.db", llm_transport=ScriptedLLMTransport([])
+        )
+    ) as client2:
+        _post_json(client2, "/api/v2/teachers", {"id": "t1", "name": "张老师"})
+        _post_json(client2, "/api/v2/classes", {
+            "id": "cl1", "name": "七年级1班", "grade": "七年级",
+        })
+        _post_json(client2, "/api/v2/courses", {
+            "id": "co1", "name": "数学", "grade": "七年级",
+        })
+        _post_json(client2, "/api/v2/events", {
+            "id": "ev_day",
+            "course_id": "co1",
+            "class_ids": ["cl1"],
+            "teacher_ids": ["t1"],
+            "weekly_count": 8,
+        })
+        _post_json(client2, "/api/v2/rules", {
+            "id": "whole_day_block",
+            "kind": "sequence",
+            "mode": "block",
+            "selector": {"event_ids": ["ev_day"]},
+            "size": 8,
+            "min_blocks": 1,
+            "hard": True,
+            "source": "manual",
+            "note": "全天连堂",
+        })
+        diag = client2.post("/api/v2/schedule/diagnose", json={})
+        assert diag.status_code == 200, diag.text
+        body = diag.json()
+        assert body["feasible"] is True
+        assert body["conflict_rule_ids"] == []
+
+
+def test_api_rules_strict_bool_and_null_consistency(tmp_path: Path) -> None:
+    with TestClient(
+        create_app(
+            tmp_path / "rules_strict_bool.db", llm_transport=ScriptedLLMTransport([])
+        )
+    ) as client:
+        _seed_api_minimal(client)
+        created = client.post("/api/v2/rules", json={
+            "id": "r_toggle",
+            "kind": "availability",
+            "selector": {"teacher_ids": ["t1"]},
+            "slots": {"days": [3], "periods": [5]},
+            "hard": False,
+            "weight": 10,
+            "enabled": True,
+            "source": "manual",
+            "note": "待开关规则",
+        })
+        assert created.status_code == 201, created.text
+        for bad in ("false", 0, 1, "true", None):
+            toggle = client.post(
+                "/api/v2/rules/r_toggle/toggle", json={"enabled": bad}
+            )
+            assert toggle.status_code == 422, toggle.text
+            assert toggle.json()["code"] == "INVALID_PAYLOAD"
+            presets = client.post(
+                "/api/v2/rules/presets/apply",
+                json={"overwrite_existing": bad},
+            )
+            assert presets.status_code == 422, presets.text
+            assert presets.json()["code"] == "INVALID_PAYLOAD"
+        toggled = client.post(
+            "/api/v2/rules/r_toggle/toggle", json={"enabled": False}
+        )
+        assert toggled.status_code == 200, toggled.text
+        assert toggled.json()["enabled"] is False
+        applied = client.post(
+            "/api/v2/rules/presets/apply", json={"overwrite_existing": True}
+        )
+        assert applied.status_code == 200, applied.text
+        applied_default = client.post("/api/v2/rules/presets/apply")
+        assert applied_default.status_code == 200, applied_default.text
+        applied_empty = client.post("/api/v2/rules/presets/apply", json={})
+        assert applied_empty.status_code == 200, applied_empty.text
+
+
+def test_solve_passes_through_unknown_and_model_invalid(monkeypatch) -> None:
+    from ortools.sat.python import cp_model
+
+    settings = Settings()
+    ev = Event(
+        id="ev1",
+        course_id="co1",
+        class_ids=("c1",),
+        teacher_ids=("t1",),
+        weekly_count=2,
+    )
+    monkeypatch.setattr(cp_model.CpSolver, "NumBranches", lambda self: 0)
+    monkeypatch.setattr(cp_model.CpSolver, "NumConflicts", lambda self: 0)
+    for status_const, expected in (
+        (cp_model.UNKNOWN, "UNKNOWN"),
+        (cp_model.MODEL_INVALID, "MODEL_INVALID"),
+    ):
+        monkeypatch.setattr(
+            cp_model.CpSolver,
+            "Solve",
+            lambda self, model, _c=status_const: _c,
+        )
+        result = solve([ev], [], settings, allow_partial=True, time_limit_sec=1.0)
+        assert result.status == expected
+        assert result.stats.status == expected
+        assert result.placements == []
+        assert result.unplaced == []
+
+
+def test_api_run_and_dry_run_passthrough_unknown_and_model_invalid(
+    tmp_path: Path, monkeypatch
+) -> None:
+    with TestClient(
+        create_app(
+            tmp_path / "status_passthrough.db", llm_transport=ScriptedLLMTransport([])
+        )
+    ) as client:
+        _seed_api_minimal(client)
+        services = client.app.state.services
+        for status, expected_code, http_status in (
+            ("UNKNOWN", "SOLVER_UNKNOWN", 409),
+            ("MODEL_INVALID", "SOLVER_MODEL_INVALID", 422),
+        ):
+            def fake_solve(*args, _status=status, **kwargs):
+                return SolveResult(
+                    status=_status,
+                    stats=SolveStats(status=_status, wall_time_sec=0.01),
+                )
+
+            monkeypatch.setattr(services.solver, "solve", fake_solve)
+            run_resp = client.post("/api/v2/schedule/run", json={})
+            assert run_resp.status_code == http_status, run_resp.text
+            assert run_resp.json()["code"] == expected_code
+            dry_resp = client.post("/api/v2/schedule/dry-run", json={})
+            assert dry_resp.status_code == 200, dry_resp.text
+            report = dry_resp.json()["report"]
+            assert report["status"] == status
+            assert report["feasible"] is False
+            assert report["verifier_passed"] is True
+            assert report["conflict_rule_ids"] == []

@@ -25,6 +25,7 @@ from .models import (
     Settings,
     TeacherId,
 )
+from .ports import unwrap_mutation_payload
 from .rules import PinRule, Rule
 
 
@@ -169,6 +170,32 @@ def validate_settings_pin_conflicts(
     )
 
 
+UPSERT_TARGET_KEYS: dict[str, str] = {
+    "upsert_teacher": "teacher_id",
+    "upsert_class": "class_id",
+    "upsert_course": "course_id",
+    "upsert_resource_pool": "pool_id",
+    "upsert_event": "event_id",
+    "upsert_rule": "rule_id",
+}
+
+
+def prepare_upsert_payload(op: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Unwrap single-key wrapper and normalize typed target key into `id`."""
+    raw = dict(unwrap_mutation_payload(op, dict(payload)))
+    typed_key = UPSERT_TARGET_KEYS.get(op)
+    if typed_key is not None:
+        target_id = extract_target_id(raw, typed_key)
+        raw = {k: v for k, v in raw.items() if k != typed_key}
+        raw["id"] = target_id
+    return raw
+
+
+def normalize_upsert_rule_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize an upsert_rule payload (bare or `{"rule": ...}` wrapped)."""
+    return prepare_upsert_payload("upsert_rule", payload)
+
+
 def extract_target_id(payload: Mapping[str, Any], typed_key: str) -> str:
     """Resolve mutation target ID from `id` and/or a typed key (e.g. rule_id).
 
@@ -217,7 +244,7 @@ def parse_strict_bool(
     default: bool = False,
 ) -> bool:
     """Strict boolean parsing: only real Python bool is accepted."""
-    if key not in payload or payload.get(key) is None:
+    if key not in payload:
         if required:
             raise DomainError(
                 "INVALID_PAYLOAD",
@@ -291,8 +318,11 @@ def cascade_remove_pool_demand(
 
 
 __all__ = [
+    "UPSERT_TARGET_KEYS",
     "extract_target_id",
+    "normalize_upsert_rule_payload",
     "parse_strict_bool",
+    "prepare_upsert_payload",
     "cascade_delete_course",
     "cascade_remove_class",
     "cascade_remove_pool_demand",

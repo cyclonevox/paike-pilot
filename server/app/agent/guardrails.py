@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -24,7 +25,11 @@ from ..domain import (
     parse_rule,
     unwrap_mutation_payload,
 )
-from ..domain.semantics import extract_target_id, parse_strict_bool
+from ..domain.semantics import (
+    extract_target_id,
+    parse_strict_bool,
+    prepare_upsert_payload,
+)
 
 GUARDRAIL_FUZZY_HARD_RULE = "GUARDRAIL_FUZZY_HARD_RULE"
 
@@ -60,8 +65,41 @@ EXPLICIT_HARD_SIGNALS: tuple[str, ...] = (
     "禁止",
 )
 
-_NEGATION_PREFIX_CHARS: tuple[str, ...] = ("不", "别", "没", "勿", "非", "无")
-_CLAUSE_PUNCTUATION: tuple[str, ...] = ("，", "。", ",", ".", "!", "?", "！", "？", "；", ";", ":", "：", "\n")
+_CLAUSE_SPLIT_RE = re.compile(
+    r"[，,。；;！？!?、\n]|但是|不过|可是|而是|然而|并且|同时|而且|但"
+)
+_NEGATION_PHRASES: tuple[str, ...] = (
+    "不要",
+    "不必",
+    "不用",
+    "无需",
+    "无须",
+    "没必要",
+    "没有必要",
+    "不要求",
+    "不希望",
+    "不想",
+    "不愿",
+    "不需要",
+    "不准",
+    "不得",
+    "不能",
+    "不许",
+    "不是",
+    "不做硬性",
+    "不做",
+    "不必须",
+    "不硬性",
+    "不太",
+    "别把",
+    "别设",
+    "别排成",
+    "别太",
+    "别用",
+    "别硬性",
+    "别做",
+    "非硬性",
+)
 
 DryRunCache = dict[str, tuple[DryRunReport, RunId | None]]
 
@@ -88,26 +126,27 @@ def has_fuzzy_preference_signal(user_message: str) -> bool:
 
 
 def has_explicit_hard_signal(user_message: str) -> bool:
-    """Detect explicit mandate while skipping negated substrings (不必硬性等)."""
+    """Detect explicit mandate per clause, respecting word-level negation scope."""
     text = user_message or ""
-    for signal in EXPLICIT_HARD_SIGNALS:
-        start = 0
-        while True:
-            idx = text.find(signal, start)
-            if idx == -1:
-                break
-            prefix = text[max(0, idx - 6) : idx]
-            for separator in _CLAUSE_PUNCTUATION:
-                if separator in prefix:
-                    prefix = prefix.rsplit(separator, 1)[-1]
-            if not any(neg in prefix for neg in _NEGATION_PREFIX_CHARS):
-                return True
-            start = idx + len(signal)
+    for clause in _CLAUSE_SPLIT_RE.split(text):
+        clause = clause.strip()
+        if not clause:
+            continue
+        for signal in EXPLICIT_HARD_SIGNALS:
+            start = 0
+            while True:
+                idx = clause.find(signal, start)
+                if idx == -1:
+                    break
+                prefix = clause[:idx]
+                if not any(phrase in prefix for phrase in _NEGATION_PHRASES):
+                    return True
+                start = idx + len(signal)
     return False
 
 
 def _parse_rule_payload(payload: Mapping[str, Any]) -> Rule:
-    return parse_rule(unwrap_mutation_payload("upsert_rule", dict(payload)))
+    return parse_rule(prepare_upsert_payload("upsert_rule", payload))
 
 
 def iter_rule_payloads(mutation: Mutation) -> list[dict[str, Any]]:
@@ -127,13 +166,11 @@ def _validate_mutation_controls(
         payload = dict(mutation.payload or {})
         typed_key = _MUTATION_TARGET_KEYS.get(op)
         if typed_key is not None:
-            data = (
-                dict(unwrap_mutation_payload(op, payload))
-                if op.startswith("upsert_")
-                else payload
-            )
             try:
-                extract_target_id(data, typed_key)
+                if op.startswith("upsert_"):
+                    prepare_upsert_payload(op, payload)
+                else:
+                    extract_target_id(payload, typed_key)
             except DomainError as exc:
                 return exc
         if op == "toggle_rule":
@@ -196,7 +233,9 @@ def fuzzy_preference_guardrail(
         if mutation.op == "upsert_rule":
             try:
                 rule = _parse_rule_payload(payload)
-            except DomainError:
+            except DomainError as exc:
+                if exc.code in ("CONFLICTING_TARGET_ID", "INVALID_PAYLOAD"):
+                    raise
                 continue
             if rule.note.strip():
                 notes.append(rule.note)
@@ -326,7 +365,7 @@ def audit_proposal_warnings(
             try:
                 rule_id = RuleId(extract_target_id(payload, "rule_id"))
             except DomainError as exc:
-                if exc.code == "CONFLICTING_TARGET_ID":
+                if exc.code in ("CONFLICTING_TARGET_ID", "INVALID_PAYLOAD"):
                     raise
                 continue
             existing = existing_by_id.get(rule_id)
@@ -337,7 +376,7 @@ def audit_proposal_warnings(
                 rule_id = RuleId(extract_target_id(payload, "rule_id"))
                 enabled = parse_strict_bool(payload, "enabled", required=True)
             except DomainError as exc:
-                if exc.code == "CONFLICTING_TARGET_ID":
+                if exc.code in ("CONFLICTING_TARGET_ID", "INVALID_PAYLOAD"):
                     raise
                 continue
             existing = existing_by_id.get(rule_id)
@@ -346,7 +385,9 @@ def audit_proposal_warnings(
         elif mutation.op == "upsert_rule":
             try:
                 new_rule = _parse_rule_payload(payload)
-            except DomainError:
+            except DomainError as exc:
+                if exc.code in ("CONFLICTING_TARGET_ID", "INVALID_PAYLOAD"):
+                    raise
                 continue
             existing = existing_by_id.get(new_rule.id)
             if existing is None or not existing.hard:

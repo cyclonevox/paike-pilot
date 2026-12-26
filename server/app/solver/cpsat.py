@@ -1019,8 +1019,15 @@ def _solve_pass(
             num_conflicts=solver.NumConflicts(),
             objective_value=None,
         )
+        passthrough_status: Literal["INFEASIBLE", "UNKNOWN", "MODEL_INVALID"] = (
+            "UNKNOWN"
+            if status_name == "UNKNOWN"
+            else "MODEL_INVALID"
+            if status_name == "MODEL_INVALID"
+            else "INFEASIBLE"
+        )
         return SolveResult(
-            status="INFEASIBLE",
+            status=passthrough_status,
             placements=[],
             unplaced=[],
             soft_penalties=[],
@@ -1197,7 +1204,7 @@ def solve(
         seed=seed,
         custom_rules=custom_rules,
     )
-    if min_miss_res.status == "INFEASIBLE":
+    if min_miss_res.status not in ("OPTIMAL", "FEASIBLE", "PARTIAL"):
         return min_miss_res
 
     min_unplaced = sum(u.missing for u in min_miss_res.unplaced)
@@ -1221,6 +1228,8 @@ def solve(
     )
     if final_res.status == "INFEASIBLE":
         return min_miss_res
+    if final_res.status in ("UNKNOWN", "MODEL_INVALID"):
+        return final_res
 
     total_wall = time.perf_counter() - t_total
     merged_stats = SolveStats(
@@ -1293,7 +1302,7 @@ def diagnose_conflicts(
             all_sb = [
                 sb[(ev.id, d, p)]
                 for d in range(1, days + 1)
-                for p in range(1, periods - b_size + 1)
+                for p in range(1, periods - b_size + 2)
             ]
             lit = assumptions[b_rule_id]
             if all_sb:

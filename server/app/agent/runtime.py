@@ -361,11 +361,28 @@ class AgentRuntime:
                 )
         else:
             summary = f"已应用 {applied_count} 项变更（未自动重排）。"
+        history = [dict(message) for message in session.messages]
+        if schedule_error is not None:
+            approval_summary = (
+                f"审批已完成：已批准并应用 {applied_count} 项变更，"
+                "但自动重排失败，当前课表未更新。"
+            )
+        elif run_id is not None:
+            approval_summary = (
+                f"审批已完成：已批准并应用 {applied_count} 项变更，"
+                "并已生成新的排课版本。"
+            )
+        else:
+            approval_summary = (
+                f"审批已完成：已批准并应用 {applied_count} 项变更（未自动重排）。"
+            )
+        history.append({"role": "assistant", "content": approval_summary})
         self._persist(
             session,
             status="idle",
             pending_proposal=None,
-            guardrail_cursor=len(session.messages),
+            messages=history,
+            guardrail_cursor=len(history),
         )
         return ApprovalResult(
             session_id=session_id,

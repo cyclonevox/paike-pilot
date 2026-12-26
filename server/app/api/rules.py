@@ -4,20 +4,12 @@ from __future__ import annotations
 from typing import Any, Literal
 
 from fastapi import APIRouter, Body, Depends, Query
-from pydantic import BaseModel
 
 from ..domain import DomainError, RuleId, dump_rule, parse_rule
+from ..domain.semantics import parse_strict_bool
 from .deps import AppServices, get_services
 
 router = APIRouter(prefix="/api/v2", tags=["v2-rules"])
-
-
-class ToggleRequest(BaseModel):
-    enabled: bool
-
-
-class ApplyPresetsRequest(BaseModel):
-    overwrite_existing: bool = False
 
 
 @router.get("/rules")
@@ -41,10 +33,12 @@ def upsert_rule(
 
 @router.post("/rules/presets/apply")
 def apply_presets(
-    payload: ApplyPresetsRequest | None = Body(default=None),
+    payload: dict[str, Any] | None = Body(default=None),
     services: AppServices = Depends(get_services),
 ) -> dict[str, Any]:
-    overwrite = bool(payload.overwrite_existing) if payload is not None else False
+    overwrite = parse_strict_bool(
+        payload or {}, "overwrite_existing", required=False, default=False
+    )
     applied = services.command.apply_default_presets(overwrite_existing=overwrite)
     return {"count": len(applied), "applied": [dump_rule(rule) for rule in applied]}
 
@@ -79,7 +73,8 @@ def delete_rule(
 @router.post("/rules/{rule_id}/toggle")
 def toggle_rule(
     rule_id: str,
-    payload: ToggleRequest = Body(...),
+    payload: dict[str, Any] = Body(...),
     services: AppServices = Depends(get_services),
 ) -> dict[str, Any]:
-    return dump_rule(services.command.toggle_rule(RuleId(rule_id), enabled=payload.enabled))
+    enabled = parse_strict_bool(payload, "enabled", required=True)
+    return dump_rule(services.command.toggle_rule(RuleId(rule_id), enabled=enabled))

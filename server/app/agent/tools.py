@@ -60,6 +60,7 @@ from ..domain.semantics import (
     entity_not_found,
     extract_target_id,
     parse_strict_bool,
+    prepare_upsert_payload,
     require_event_references,
     validate_pin_bounds,
     validate_settings_pin_conflicts,
@@ -331,26 +332,6 @@ def mutation_fingerprint(mutations: Sequence[Mutation]) -> str:
     return json.dumps(canonical, ensure_ascii=False, sort_keys=True, default=str)
 
 
-_UPSERT_TARGET_KEYS: dict[str, str] = {
-    "upsert_teacher": "teacher_id",
-    "upsert_class": "class_id",
-    "upsert_course": "course_id",
-    "upsert_resource_pool": "pool_id",
-    "upsert_event": "event_id",
-    "upsert_rule": "rule_id",
-}
-
-
-def _prepare_upsert_payload(op: str, payload: dict[str, Any]) -> dict[str, Any]:
-    raw = dict(unwrap_mutation_payload(op, dict(payload)))
-    typed_key = _UPSERT_TARGET_KEYS.get(op)
-    if typed_key is not None and typed_key in raw:
-        target_id = extract_target_id(raw, typed_key)
-        raw = {k: v for k, v in raw.items() if k != typed_key}
-        raw["id"] = target_id
-    return raw
-
-
 def apply_mutations_to_snapshot(
     *,
     settings: Settings,
@@ -384,7 +365,7 @@ def apply_mutations_to_snapshot(
                 validate_settings_pin_conflicts(new_settings, rule_map.values())
                 current_settings = new_settings
             elif op == "upsert_teacher":
-                teacher = Teacher.model_validate(_prepare_upsert_payload(op, payload))
+                teacher = Teacher.model_validate(prepare_upsert_payload(op, payload))
                 teacher_map[teacher.id] = teacher
             elif op == "delete_teacher":
                 teacher_id = TeacherId(extract_target_id(payload, "teacher_id"))
@@ -395,7 +376,7 @@ def apply_mutations_to_snapshot(
                 del teacher_map[teacher_id]
                 event_map = cascade_remove_teacher(event_map, teacher_id)
             elif op == "upsert_class":
-                class_group = ClassGroup.model_validate(_prepare_upsert_payload(op, payload))
+                class_group = ClassGroup.model_validate(prepare_upsert_payload(op, payload))
                 ensure_unique_class_name(list(class_map.values()), class_group)
                 class_map[class_group.id] = class_group
             elif op == "delete_class":
@@ -405,7 +386,7 @@ def apply_mutations_to_snapshot(
                 del class_map[class_id]
                 event_map = cascade_remove_class(event_map, class_id)
             elif op == "upsert_course":
-                course = Course.model_validate(_prepare_upsert_payload(op, payload))
+                course = Course.model_validate(prepare_upsert_payload(op, payload))
                 ensure_unique_course(list(course_map.values()), course)
                 course_map[course.id] = course
                 for event_id, event in list(event_map.items()):
@@ -424,7 +405,7 @@ def apply_mutations_to_snapshot(
                 del course_map[course_id]
                 event_map = cascade_delete_course(event_map, course_id)
             elif op == "upsert_resource_pool":
-                pool = ResourcePool.model_validate(_prepare_upsert_payload(op, payload))
+                pool = ResourcePool.model_validate(prepare_upsert_payload(op, payload))
                 ensure_unique_pool_name(list(pool_map.values()), pool)
                 pool_map[pool.id] = pool
             elif op == "delete_resource_pool":
@@ -436,7 +417,7 @@ def apply_mutations_to_snapshot(
                 del pool_map[pool_id]
                 event_map = cascade_remove_pool_demand(event_map, pool_id)
             elif op == "upsert_event":
-                event = Event.model_validate(_prepare_upsert_payload(op, payload))
+                event = Event.model_validate(prepare_upsert_payload(op, payload))
                 require_event_references(
                     event,
                     course_ids=course_map.keys(),
@@ -457,7 +438,7 @@ def apply_mutations_to_snapshot(
                     raise entity_not_found("EVENT_NOT_FOUND", "事件", event_id, "events")
                 del event_map[event_id]
             elif op == "upsert_rule":
-                rule = parse_rule(_prepare_upsert_payload(op, payload))
+                rule = parse_rule(prepare_upsert_payload(op, payload))
                 validate_pin_bounds(rule, current_settings)
                 rule_map[rule.id] = rule
             elif op == "toggle_rule":
@@ -917,7 +898,10 @@ class ToolExecutor:
             except Exception as exc:
                 raise DomainError("DIFF_ERROR", f"计算方案差异失败：{exc}") from exc
 
-        if result.status == "INFEASIBLE" and not result.placements:
+        if (
+            result.status in ("INFEASIBLE", "UNKNOWN", "MODEL_INVALID")
+            and not result.placements
+        ):
             # 无解时没有可校验的课表格；冲突已由 conflict_rule_ids 如实呈现，
             # 真正落库仍由 run_schedule 的独立校验门禁把关。
             verify_report = VerifyReport(
@@ -977,7 +961,7 @@ class ToolExecutor:
             )
 
         unplaced = list(result.unplaced)
-        feasible = result.status != "INFEASIBLE" and not unplaced
+        feasible = result.status in ("OPTIMAL", "FEASIBLE") and not unplaced
         if diff is not None:
             soft_penalty_delta = diff.soft_penalty_delta
         elif base_record is not None:

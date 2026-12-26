@@ -158,6 +158,34 @@ def init_v2_db(db_path: Path | str | None = None) -> None:
                 "ALTER TABLE agent_sessions "
                 "ADD COLUMN guardrail_cursor INTEGER NOT NULL DEFAULT 0"
             )
+            # One-time legacy backfill: advance cursor past old approval/reject
+            # boundaries; sessions without any boundary stay at 0.
+            legacy_rows = conn.execute(
+                "SELECT session_id, messages_json FROM agent_sessions"
+            ).fetchall()
+            for row in legacy_rows:
+                try:
+                    messages = json.loads(row["messages_json"] or "[]")
+                except (json.JSONDecodeError, TypeError):
+                    continue
+                if not isinstance(messages, list):
+                    continue
+                boundary = -1
+                for idx, message in enumerate(messages):
+                    if not isinstance(message, dict):
+                        continue
+                    role = message.get("role")
+                    content = str(message.get("content") or "")
+                    if role == "assistant" and content.startswith("【提案已批准】"):
+                        boundary = idx
+                    elif role == "user" and content.startswith("【已拒绝提案】"):
+                        boundary = idx
+                if boundary >= 0:
+                    conn.execute(
+                        "UPDATE agent_sessions SET guardrail_cursor = ? "
+                        "WHERE session_id = ?",
+                        (min(boundary + 1, len(messages)), row["session_id"]),
+                    )
         defaults = Settings().model_dump()
         for k, v in defaults.items():
             conn.execute(

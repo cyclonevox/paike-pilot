@@ -47,7 +47,8 @@ LLM 永远不直接生成 timetable 或直接写库；写操作只有 `approve` 
   mutation `payload` 支持直接字段或单键包装（`settings`/`teacher`/`class`/`course`/
   `resource_pool`/`event`/`rule`），沙箱 dry-run 与 approve 落库保持同一解包语义；
   同时携带专用字段（如 `teacher_id`/`rule_id`）与通用 `id` 且值不一致时直接拒绝并抛
-  `CONFLICTING_TARGET_ID`；值一致或仅提供一个时正常解析（空白/非字符串视为无效）；
+  `CONFLICTING_TARGET_ID`；值一致或仅提供一个时由 `domain.semantics.prepare_upsert_payload`
+  统一归一化为 `id`（空白/非字符串视为 `INVALID_PAYLOAD`）；
   `update_settings` 支持只传部分字段，在单写事务内与当前/已存 `Settings` 原子合并而不是回退默认值，
   并发部分更新不会互相覆盖。
 - `source` 规则来源口径：`manual`/`agent`/`preset`。API/人工 CRUD 与 Rule 模型缺省 `source="manual"`；
