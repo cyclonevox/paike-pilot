@@ -1,0 +1,229 @@
+"""Single write-side command facade (`CommandPort`) over v2 SQLite."""
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from pydantic import ValidationError
+
+from ..domain.models import (
+    ClassGroup,
+    Course,
+    DomainError,
+    Event,
+    ResourcePool,
+    Settings,
+    SolveResult,
+    Teacher,
+)
+from ..domain.ports import (
+    AgentSessionRecord,
+    Mutation,
+    ScheduleRunRecord,
+    SolverPort,
+    VerifierPort,
+)
+from ..domain.rules import Rule
+from ..infra import connect_v2, get_settings, init_v2_db
+from ..queries.views import SQLiteQueryService
+from . import roster
+from . import rules as rule_ops
+from .schedule import ScheduleCommands
+
+
+def _invalid_payload(op: str, errors: list[dict[str, Any]]) -> DomainError:
+    msg = errors[0].get("msg", "参数无效") if errors else "参数无效"
+    return DomainError("INVALID_PAYLOAD", f"{op} 参数校验失败：{msg}", {"errors": errors})
+
+
+def _payload_get(op: str, payload: dict[str, Any], *keys: str) -> Any:
+    for key in keys:
+        if key in payload:
+            return payload[key]
+    raise DomainError(
+        "INVALID_PAYLOAD",
+        f"变更 {op} 缺少字段：{'/'.join(keys)}",
+        {"op": op, "payload": payload},
+    )
+
+
+def _parse_model(op: str, cls: type, payload: dict[str, Any]) -> Any:
+    try:
+        return cls.model_validate(payload)
+    except ValidationError as exc:
+        raise _invalid_payload(op, exc.errors()) from exc
+
+
+class SQLiteCommandService:
+    """Implements `CommandPort` with a single-transaction mutation batch."""
+
+    def __init__(
+        self,
+        db_path: Path | str | None = None,
+        solver: SolverPort | None = None,
+        verifier: VerifierPort | None = None,
+    ) -> None:
+        self.db_path = db_path
+        init_v2_db(db_path)
+        self.query = SQLiteQueryService(db_path)
+        self._schedule = ScheduleCommands(db_path, solver, verifier, self.query)
+
+    # ---- settings & roster ----
+
+    def update_settings(self, settings: Settings) -> Settings:
+        with connect_v2(self.db_path) as conn:
+            return roster.update_settings(conn, settings)
+
+    def upsert_teacher(self, teacher: Teacher) -> Teacher:
+        with connect_v2(self.db_path) as conn:
+            return roster.upsert_teacher(conn, teacher)
+
+    def delete_teacher(self, teacher_id: str) -> None:
+        with connect_v2(self.db_path) as conn:
+            roster.delete_teacher(conn, teacher_id)
+
+    def upsert_class(self, cls: ClassGroup) -> ClassGroup:
+        with connect_v2(self.db_path) as conn:
+            return roster.upsert_class(conn, cls)
+
+    def delete_class(self, class_id: str) -> None:
+        with connect_v2(self.db_path) as conn:
+            roster.delete_class(conn, class_id)
+
+    def upsert_course(self, course: Course) -> Course:
+        with connect_v2(self.db_path) as conn:
+            return roster.upsert_course(conn, course)
+
+    def delete_course(self, course_id: str) -> None:
+        with connect_v2(self.db_path) as conn:
+            roster.delete_course(conn, course_id)
+
+    def upsert_resource_pool(self, pool: ResourcePool) -> ResourcePool:
+        with connect_v2(self.db_path) as conn:
+            return roster.upsert_resource_pool(conn, pool)
+
+    def delete_resource_pool(self, pool_id: str) -> None:
+        with connect_v2(self.db_path) as conn:
+            roster.delete_resource_pool(conn, pool_id)
+
+    def upsert_event(self, event: Event) -> Event:
+        with connect_v2(self.db_path) as conn:
+            return roster.upsert_event(conn, event)
+
+    def delete_event(self, event_id: str) -> None:
+        with connect_v2(self.db_path) as conn:
+            roster.delete_event(conn, event_id)
+
+    # ---- rules ----
+
+    def upsert_rule(self, rule: Rule) -> Rule:
+        with connect_v2(self.db_path) as conn:
+            return rule_ops.upsert_rule(conn, rule)
+
+    def toggle_rule(self, rule_id: str, *, enabled: bool) -> Rule:
+        with connect_v2(self.db_path) as conn:
+            return rule_ops.toggle_rule(conn, rule_id, enabled=enabled)
+
+    def delete_rule(self, rule_id: str) -> None:
+        with connect_v2(self.db_path) as conn:
+            rule_ops.delete_rule(conn, rule_id)
+
+    def apply_default_presets(self, *, overwrite_existing: bool = False) -> list[Rule]:
+        with connect_v2(self.db_path) as conn:
+            return rule_ops.apply_default_presets(
+                conn, get_settings(conn), overwrite_existing=overwrite_existing,
+            )
+
+    # ---- scheduling / lifecycle ----
+
+    def run_schedule(
+        self,
+        *,
+        base_run_id: str | None = None,
+        allow_partial: bool = True,
+        perturbation_weight: int = 50,
+        seed: int = 42,
+        note: str | None = None,
+    ) -> tuple[ScheduleRunRecord, SolveResult]:
+        return self._schedule.run_schedule(
+            base_run_id=base_run_id,
+            allow_partial=allow_partial,
+            perturbation_weight=perturbation_weight,
+            seed=seed,
+            note=note,
+        )
+
+    def revert_schedule(self, run_id: str) -> ScheduleRunRecord:
+        return self._schedule.revert_schedule(run_id)
+
+    def reset_all(self, *, confirm: bool = False) -> None:
+        with connect_v2(self.db_path) as conn:
+            roster.reset_all(conn, confirm=confirm)
+
+    def save_session(self, session: AgentSessionRecord) -> AgentSessionRecord:
+        with connect_v2(self.db_path) as conn:
+            return roster.save_session(conn, session)
+
+    # ---- atomic mutation batches ----
+
+    def apply_mutations(self, mutations: list[Mutation]) -> int:
+        if not mutations:
+            return 0
+        with connect_v2(self.db_path) as conn:
+            for mutation in mutations:
+                self._apply_one(conn, mutation)
+        return len(mutations)
+
+    def _apply_one(self, conn, mutation: Mutation) -> None:
+        op = mutation.op
+        payload = dict(mutation.payload)
+        if op == "update_settings":
+            raw = payload.get("settings", payload)
+            self._update_settings_conn(conn, raw, op)
+        elif op == "upsert_teacher":
+            roster.upsert_teacher(conn, _parse_model(op, Teacher, payload))
+        elif op == "delete_teacher":
+            roster.delete_teacher(conn, _payload_get(op, payload, "id", "teacher_id"))
+        elif op == "upsert_class":
+            roster.upsert_class(conn, _parse_model(op, ClassGroup, payload))
+        elif op == "delete_class":
+            roster.delete_class(conn, _payload_get(op, payload, "id", "class_id"))
+        elif op == "upsert_course":
+            roster.upsert_course(conn, _parse_model(op, Course, payload))
+        elif op == "delete_course":
+            roster.delete_course(conn, _payload_get(op, payload, "id", "course_id"))
+        elif op == "upsert_resource_pool":
+            roster.upsert_resource_pool(conn, _parse_model(op, ResourcePool, payload))
+        elif op == "delete_resource_pool":
+            roster.delete_resource_pool(conn, _payload_get(op, payload, "id", "pool_id"))
+        elif op == "upsert_event":
+            roster.upsert_event(conn, _parse_model(op, Event, payload))
+        elif op == "delete_event":
+            roster.delete_event(conn, _payload_get(op, payload, "id", "event_id"))
+        elif op == "upsert_rule":
+            rule_ops.upsert_rule(conn, payload.get("rule", payload))
+        elif op == "toggle_rule":
+            rule_id = _payload_get(op, payload, "id", "rule_id")
+            if "enabled" not in payload:
+                raise DomainError("INVALID_PAYLOAD", f"变更 {op} 缺少字段：enabled")
+            rule_ops.toggle_rule(conn, rule_id, enabled=bool(payload["enabled"]))
+        elif op == "delete_rule":
+            rule_ops.delete_rule(conn, _payload_get(op, payload, "id", "rule_id"))
+        elif op == "apply_presets":
+            rule_ops.apply_default_presets(
+                conn,
+                get_settings(conn),
+                overwrite_existing=bool(payload.get("overwrite_existing", False)),
+            )
+        else:  # pragma: no cover - MutationOp is a closed Literal
+            raise DomainError("INVALID_PAYLOAD", f"未知变更操作：{op}")
+
+    def _update_settings_conn(self, conn, raw: Any, op: str) -> None:
+        try:
+            settings = Settings.model_validate(raw)
+        except ValidationError as exc:
+            raise _invalid_payload(op, exc.errors()) from exc
+        roster.update_settings(conn, settings)
+
+
+__all__ = ["SQLiteCommandService"]
