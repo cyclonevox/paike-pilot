@@ -45,8 +45,8 @@ from ..domain import (
     VerifyReport,
     build_default_school_presets,
     dump_rule,
-    extract_mutation_id,
     parse_rule,
+    sanitize_validation_errors,
     unwrap_mutation_payload,
 )
 from ..domain.semantics import (
@@ -58,6 +58,9 @@ from ..domain.semantics import (
     ensure_unique_course,
     ensure_unique_pool_name,
     entity_not_found,
+    extract_target_id,
+    parse_strict_bool,
+    prepare_upsert_payload,
     require_event_references,
     validate_pin_bounds,
     validate_settings_pin_conflicts,
@@ -329,29 +332,6 @@ def mutation_fingerprint(mutations: Sequence[Mutation]) -> str:
     return json.dumps(canonical, ensure_ascii=False, sort_keys=True, default=str)
 
 
-def _try_extract_id(payload: dict[str, Any], key: str) -> str | None:
-    return extract_mutation_id(payload, key)
-
-
-def _extract_id(payload: dict[str, Any], key: str) -> str:
-    value = _try_extract_id(payload, key)
-    if value is None:
-        raise DomainError("INVALID_MUTATION", f"缺少有效的 {key}")
-    return value
-
-
-_PASSTHROUGH_MUTATION_ERROR_CODES: frozenset[str] = frozenset({
-    "COURSE_NOT_FOUND",
-    "CLASS_NOT_FOUND",
-    "TEACHER_NOT_FOUND",
-    "RESOURCE_POOL_NOT_FOUND",
-    "EVENT_NOT_FOUND",
-    "CONSTRAINT_VIOLATION",
-    "PIN_OUT_OF_RANGE",
-    "SETTINGS_CONFLICT_WITH_PIN",
-})
-
-
 def apply_mutations_to_snapshot(
     *,
     settings: Settings,
@@ -363,7 +343,7 @@ def apply_mutations_to_snapshot(
     rules: Sequence[Rule],
     mutations: Sequence[Mutation],
 ) -> SandboxState:
-    """在纯内存快照上顺序应用 mutations；任一非法则抛结构化 `DomainError`。"""
+    """在纯内存快照上顺序应用 mutations；错误码与 CQRS 落库保持 100% 对齐。"""
     current_settings = settings
     teacher_map = {item.id: item for item in teachers}
     class_map = {item.id: item for item in classes}
@@ -372,7 +352,7 @@ def apply_mutations_to_snapshot(
     event_map = {item.id: item for item in events}
     rule_map = {item.id: item for item in rules}
 
-    for index, mutation in enumerate(mutations):
+    for mutation in mutations:
         op = mutation.op
         payload = dict(mutation.payload or {})
         try:
@@ -385,28 +365,28 @@ def apply_mutations_to_snapshot(
                 validate_settings_pin_conflicts(new_settings, rule_map.values())
                 current_settings = new_settings
             elif op == "upsert_teacher":
-                teacher = Teacher.model_validate(unwrap_mutation_payload(op, payload))
+                teacher = Teacher.model_validate(prepare_upsert_payload(op, payload))
                 teacher_map[teacher.id] = teacher
             elif op == "delete_teacher":
-                teacher_id = TeacherId(_extract_id(payload, "teacher_id"))
+                teacher_id = TeacherId(extract_target_id(payload, "teacher_id"))
                 if teacher_id not in teacher_map:
                     raise entity_not_found(
                         "TEACHER_NOT_FOUND", "教师", teacher_id, "teachers"
                     )
                 del teacher_map[teacher_id]
-                cascade_remove_teacher(event_map, teacher_id)
+                event_map = cascade_remove_teacher(event_map, teacher_id)
             elif op == "upsert_class":
-                class_group = ClassGroup.model_validate(unwrap_mutation_payload(op, payload))
+                class_group = ClassGroup.model_validate(prepare_upsert_payload(op, payload))
                 ensure_unique_class_name(list(class_map.values()), class_group)
                 class_map[class_group.id] = class_group
             elif op == "delete_class":
-                class_id = ClassId(_extract_id(payload, "class_id"))
+                class_id = ClassId(extract_target_id(payload, "class_id"))
                 if class_id not in class_map:
                     raise entity_not_found("CLASS_NOT_FOUND", "班级", class_id, "classes")
                 del class_map[class_id]
-                cascade_remove_class(event_map, class_id)
+                event_map = cascade_remove_class(event_map, class_id)
             elif op == "upsert_course":
-                course = Course.model_validate(unwrap_mutation_payload(op, payload))
+                course = Course.model_validate(prepare_upsert_payload(op, payload))
                 ensure_unique_course(list(course_map.values()), course)
                 course_map[course.id] = course
                 for event_id, event in list(event_map.items()):
@@ -417,27 +397,27 @@ def apply_mutations_to_snapshot(
                             "grade": course.grade,
                         })
             elif op == "delete_course":
-                course_id = CourseId(_extract_id(payload, "course_id"))
+                course_id = CourseId(extract_target_id(payload, "course_id"))
                 if course_id not in course_map:
                     raise entity_not_found(
                         "COURSE_NOT_FOUND", "课程", course_id, "courses"
                     )
                 del course_map[course_id]
-                cascade_delete_course(event_map, course_id)
+                event_map = cascade_delete_course(event_map, course_id)
             elif op == "upsert_resource_pool":
-                pool = ResourcePool.model_validate(unwrap_mutation_payload(op, payload))
+                pool = ResourcePool.model_validate(prepare_upsert_payload(op, payload))
                 ensure_unique_pool_name(list(pool_map.values()), pool)
                 pool_map[pool.id] = pool
             elif op == "delete_resource_pool":
-                pool_id = ResourcePoolId(_extract_id(payload, "pool_id"))
+                pool_id = ResourcePoolId(extract_target_id(payload, "pool_id"))
                 if pool_id not in pool_map:
                     raise entity_not_found(
                         "RESOURCE_POOL_NOT_FOUND", "资源池", pool_id, "resource_pools"
                     )
                 del pool_map[pool_id]
-                cascade_remove_pool_demand(event_map, pool_id)
+                event_map = cascade_remove_pool_demand(event_map, pool_id)
             elif op == "upsert_event":
-                event = Event.model_validate(unwrap_mutation_payload(op, payload))
+                event = Event.model_validate(prepare_upsert_payload(op, payload))
                 require_event_references(
                     event,
                     course_ids=course_map.keys(),
@@ -453,22 +433,22 @@ def apply_mutations_to_snapshot(
                 })
                 event_map[event.id] = event
             elif op == "delete_event":
-                event_id = EventId(_extract_id(payload, "event_id"))
+                event_id = EventId(extract_target_id(payload, "event_id"))
                 if event_id not in event_map:
                     raise entity_not_found("EVENT_NOT_FOUND", "事件", event_id, "events")
                 del event_map[event_id]
             elif op == "upsert_rule":
-                rule = parse_rule(unwrap_mutation_payload(op, payload))
+                rule = parse_rule(prepare_upsert_payload(op, payload))
                 validate_pin_bounds(rule, current_settings)
                 rule_map[rule.id] = rule
             elif op == "toggle_rule":
-                rule_id = RuleId(_extract_id(payload, "rule_id"))
+                rule_id = RuleId(extract_target_id(payload, "rule_id"))
+                enabled = parse_strict_bool(payload, "enabled", required=True)
                 if rule_id not in rule_map:
-                    raise DomainError("RULE_NOT_FOUND", f"规则 {rule_id} 不存在")
-                enabled = payload.get("enabled")
-                if not isinstance(enabled, bool):
                     raise DomainError(
-                        "INVALID_MUTATION", "toggle_rule 的 payload.enabled 必须是布尔值"
+                        "RULE_NOT_FOUND",
+                        f"规则不存在：{rule_id}",
+                        {"id": str(rule_id)},
                     )
                 updated_rule = rule_map[rule_id].model_copy(
                     update={"enabled": enabled}
@@ -477,38 +457,33 @@ def apply_mutations_to_snapshot(
                     validate_pin_bounds(updated_rule, current_settings)
                 rule_map[rule_id] = updated_rule
             elif op == "delete_rule":
-                rule_id = RuleId(_extract_id(payload, "rule_id"))
+                rule_id = RuleId(extract_target_id(payload, "rule_id"))
                 if rule_id not in rule_map:
-                    raise DomainError("RULE_NOT_FOUND", f"规则 {rule_id} 不存在")
+                    raise DomainError(
+                        "RULE_NOT_FOUND",
+                        f"规则不存在：{rule_id}",
+                        {"id": str(rule_id)},
+                    )
                 del rule_map[rule_id]
             elif op == "apply_presets":
-                overwrite = bool(payload.get("overwrite_existing", False))
+                overwrite = parse_strict_bool(
+                    payload, "overwrite_existing", required=False, default=False
+                )
                 for preset in build_default_school_presets(current_settings):
                     if preset.id in rule_map and not overwrite:
                         continue
                     rule_map[preset.id] = preset
             else:
-                raise DomainError("INVALID_MUTATION", f"不支持的 mutation op：{op}")
-        except DomainError as exc:
-            if (
-                exc.code == "INVALID_MUTATION"
-                and exc.details.get("mutation_index") == index
-            ):
-                raise
-            if exc.code in _PASSTHROUGH_MUTATION_ERROR_CODES:
-                raise
-            details = dict(exc.details)
-            details.update({"mutation_index": index, "op": op, "cause_code": exc.code})
-            raise DomainError(
-                "INVALID_MUTATION",
-                f"第 {index + 1} 条 mutation（{op}）无效：{exc.detail}",
-                details,
-            ) from exc
+                raise DomainError("INVALID_PAYLOAD", f"未知变更操作：{op}")
+        except DomainError:
+            raise
         except ValidationError as exc:
+            errors = sanitize_validation_errors(exc.errors(include_context=False))
+            msg = errors[0]["msg"] if errors else "参数错误"
             raise DomainError(
-                "INVALID_MUTATION",
-                f"第 {index + 1} 条 mutation（{op}）字段校验失败：{_pydantic_detail(exc)}",
-                {"mutation_index": index, "op": op},
+                "INVALID_PAYLOAD",
+                f"{op} 参数校验失败：{msg}",
+                {"errors": errors},
             ) from exc
 
     return SandboxState(
@@ -923,7 +898,10 @@ class ToolExecutor:
             except Exception as exc:
                 raise DomainError("DIFF_ERROR", f"计算方案差异失败：{exc}") from exc
 
-        if result.status == "INFEASIBLE" and not result.placements:
+        if (
+            result.status in ("INFEASIBLE", "UNKNOWN", "MODEL_INVALID")
+            and not result.placements
+        ):
             # 无解时没有可校验的课表格；冲突已由 conflict_rule_ids 如实呈现，
             # 真正落库仍由 run_schedule 的独立校验门禁把关。
             verify_report = VerifyReport(
@@ -932,6 +910,7 @@ class ToolExecutor:
                 recomputed_soft_penalty=0,
                 checked_rules=sum(1 for rule in state.rules if rule.enabled),
             )
+            verifier_passed = result.status not in ("UNKNOWN", "MODEL_INVALID")
         else:
             try:
                 verify_report = self.verifier_port.verify_schedule(
@@ -945,6 +924,7 @@ class ToolExecutor:
                 raise
             except Exception as exc:
                 raise DomainError("VERIFIER_ERROR", f"沙箱独立校验失败：{exc}") from exc
+            verifier_passed = verify_report.passed
 
         conflict_rule_ids: list[str] = []
 
@@ -983,7 +963,7 @@ class ToolExecutor:
             )
 
         unplaced = list(result.unplaced)
-        feasible = result.status != "INFEASIBLE" and not unplaced
+        feasible = result.status in ("OPTIMAL", "FEASIBLE") and not unplaced
         if diff is not None:
             soft_penalty_delta = diff.soft_penalty_delta
         elif base_record is not None:
@@ -1002,7 +982,7 @@ class ToolExecutor:
             soft_penalty_delta=soft_penalty_delta,
             diff=diff,
             churn_warning=bool(diff.churn_warning) if diff is not None else False,
-            verifier_passed=verify_report.passed,
+            verifier_passed=verifier_passed,
             verifier_violations=list(verify_report.violations),
             wall_time_sec=result.stats.wall_time_sec if result.stats is not None else 0.0,
         )

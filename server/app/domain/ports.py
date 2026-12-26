@@ -112,23 +112,12 @@ def unwrap_mutation_payload(op: str, payload: Mapping[str, Any]) -> dict[str, An
     return dict(payload)
 
 
-def extract_mutation_id(payload: Mapping[str, Any], *keys: str) -> str | None:
-    """统一 mutation 目标 ID 取键语义：专用键优先于通用 `id`，忽略空白/非字符串值。
-
-    沙箱 dry-run 与落库 commit 必须解析出同一目标；同时携带专用键与 `id` 且不一致时，
-    以专用键（如 `teacher_id`/`rule_id`）为准。
-    """
-    for field in (*keys, "id"):
-        value = payload.get(field)
-        if isinstance(value, str) and value.strip():
-            return value.strip()
-    return None
-
-
 class DryRunReport(_FrozenDTO):
     """Sandbox solve + verification preview shown to the user before commit."""
     feasible: bool
-    status: Literal["OPTIMAL", "FEASIBLE", "PARTIAL", "INFEASIBLE"]
+    status: Literal[
+        "OPTIMAL", "FEASIBLE", "PARTIAL", "INFEASIBLE", "UNKNOWN", "MODEL_INVALID"
+    ]
     placed_count: int = Field(default=0, ge=0)
     unplaced: list[UnplacedItem] = Field(default_factory=list)
     conflict_rule_ids: list[str] = Field(default_factory=list)
@@ -159,6 +148,7 @@ class AgentSessionRecord(_FrozenDTO):
     status: Literal["idle", "waiting_approval", "completed"] = "idle"
     messages: list[dict[str, Any]] = Field(default_factory=list)
     pending_proposal: Proposal | None = None
+    guardrail_cursor: int = Field(default=0, ge=0)
     updated_at: str = ""
 
     @model_validator(mode="after")
@@ -377,7 +367,9 @@ class CommandPort(Protocol):
     def delete_rule(self, rule_id: RuleId) -> None:
         ...
 
-    def apply_default_presets(self) -> list[Rule]:
+    def apply_default_presets(
+        self, *, overwrite_existing: bool = False
+    ) -> list[Rule]:
         ...
 
     def apply_mutations(self, mutations: list[Mutation]) -> int:

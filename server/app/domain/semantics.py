@@ -9,7 +9,8 @@ Both `app.commands` and `app.agent.tools` must enforce identical rules for:
 """
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
+from typing import Any
 
 from .models import (
     ClassGroup,
@@ -24,6 +25,7 @@ from .models import (
     Settings,
     TeacherId,
 )
+from .ports import unwrap_mutation_payload
 from .rules import PinRule, Rule
 
 
@@ -168,55 +170,159 @@ def validate_settings_pin_conflicts(
     )
 
 
+UPSERT_TARGET_KEYS: dict[str, str] = {
+    "upsert_teacher": "teacher_id",
+    "upsert_class": "class_id",
+    "upsert_course": "course_id",
+    "upsert_resource_pool": "pool_id",
+    "upsert_event": "event_id",
+    "upsert_rule": "rule_id",
+}
+
+
+def prepare_upsert_payload(op: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Unwrap single-key wrapper and normalize typed target key into `id`."""
+    raw = dict(unwrap_mutation_payload(op, dict(payload)))
+    typed_key = UPSERT_TARGET_KEYS.get(op)
+    if typed_key is not None:
+        target_id = extract_target_id(raw, typed_key)
+        raw = {k: v for k, v in raw.items() if k != typed_key}
+        raw["id"] = target_id
+    return raw
+
+
+def normalize_upsert_rule_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize an upsert_rule payload (bare or `{"rule": ...}` wrapped)."""
+    return prepare_upsert_payload("upsert_rule", payload)
+
+
+def extract_target_id(payload: Mapping[str, Any], typed_key: str) -> str:
+    """Resolve mutation target ID from `id` and/or a typed key (e.g. rule_id).
+
+    - Both provided as non-empty strings but differ -> CONFLICTING_TARGET_ID.
+    - Otherwise take the non-empty one; missing/non-string/blank -> INVALID_PAYLOAD.
+    """
+    id_present = "id" in payload and payload.get("id") is not None
+    typed_present = typed_key != "id" and typed_key in payload and payload.get(typed_key) is not None
+    if id_present and not isinstance(payload["id"], str):
+        raise DomainError(
+            "INVALID_PAYLOAD",
+            f"字段 id 必须是非空字符串，收到 {payload['id']!r}",
+            {"field": "id"},
+        )
+    if typed_present and not isinstance(payload[typed_key], str):
+        raise DomainError(
+            "INVALID_PAYLOAD",
+            f"字段 {typed_key} 必须是非空字符串，收到 {payload[typed_key]!r}",
+            {"field": typed_key},
+        )
+    id_value = payload["id"].strip() if id_present else ""
+    typed_value = payload[typed_key].strip() if typed_present else ""
+    if id_value and typed_value:
+        if id_value != typed_value:
+            raise DomainError(
+                "CONFLICTING_TARGET_ID",
+                f"目标 ID 冲突：id={id_value} 与 {typed_key}={typed_value} 不一致",
+                {"id": id_value, typed_key: typed_value, "typed_key": typed_key},
+            )
+        return id_value
+    value = id_value or typed_value
+    if not value:
+        raise DomainError(
+            "INVALID_PAYLOAD",
+            f"缺少有效的目标 ID（id/{typed_key}）",
+            {"typed_key": typed_key},
+        )
+    return value
+
+
+def parse_strict_bool(
+    payload: Mapping[str, Any],
+    key: str,
+    *,
+    required: bool = True,
+    default: bool = False,
+) -> bool:
+    """Strict boolean parsing: only real Python bool is accepted."""
+    if key not in payload:
+        if required:
+            raise DomainError(
+                "INVALID_PAYLOAD",
+                f"缺少布尔字段：{key}",
+                {"field": key},
+            )
+        return default
+    value = payload[key]
+    if not isinstance(value, bool):
+        raise DomainError(
+            "INVALID_PAYLOAD",
+            f"字段 {key} 必须是布尔值（true/false），收到 {value!r}",
+            {"field": key, "value": value},
+        )
+    return value
+
+
 def cascade_remove_teacher(
-    events: dict[EventId, Event], teacher_id: TeacherId
-) -> None:
-    for event_id, event in list(events.items()):
+    events: Mapping[EventId, Event], teacher_id: TeacherId
+) -> dict[EventId, Event]:
+    result: dict[EventId, Event] = {}
+    for event_id, event in events.items():
         if teacher_id not in event.teacher_ids:
+            result[event_id] = event
             continue
         remaining = tuple(tid for tid in event.teacher_ids if tid != teacher_id)
-        if not remaining:
-            del events[event_id]
-        else:
-            events[event_id] = event.model_copy(update={"teacher_ids": remaining})
+        if remaining:
+            result[event_id] = event.model_copy(update={"teacher_ids": remaining})
+    return result
 
 
 def cascade_remove_class(
-    events: dict[EventId, Event], class_id: ClassId
-) -> None:
-    for event_id, event in list(events.items()):
+    events: Mapping[EventId, Event], class_id: ClassId
+) -> dict[EventId, Event]:
+    result: dict[EventId, Event] = {}
+    for event_id, event in events.items():
         if class_id not in event.class_ids:
+            result[event_id] = event
             continue
         remaining = tuple(cid for cid in event.class_ids if cid != class_id)
-        if not remaining:
-            del events[event_id]
-        else:
-            events[event_id] = event.model_copy(update={"class_ids": remaining})
+        if remaining:
+            result[event_id] = event.model_copy(update={"class_ids": remaining})
+    return result
 
 
 def cascade_delete_course(
-    events: dict[EventId, Event], course_id: CourseId
-) -> None:
-    for event_id, event in list(events.items()):
-        if event.course_id == course_id:
-            del events[event_id]
+    events: Mapping[EventId, Event], course_id: CourseId
+) -> dict[EventId, Event]:
+    return {
+        event_id: event
+        for event_id, event in events.items()
+        if event.course_id != course_id
+    }
 
 
 def cascade_remove_pool_demand(
-    events: dict[EventId, Event], pool_id: ResourcePoolId
-) -> None:
-    for event_id, event in list(events.items()):
+    events: Mapping[EventId, Event], pool_id: ResourcePoolId
+) -> dict[EventId, Event]:
+    result: dict[EventId, Event] = {}
+    for event_id, event in events.items():
         if pool_id not in event.resource_demands:
+            result[event_id] = event
             continue
         demands = {
             pid: demand
             for pid, demand in event.resource_demands.items()
             if pid != pool_id
         }
-        events[event_id] = event.model_copy(update={"resource_demands": demands})
+        result[event_id] = event.model_copy(update={"resource_demands": demands})
+    return result
 
 
 __all__ = [
+    "UPSERT_TARGET_KEYS",
+    "extract_target_id",
+    "normalize_upsert_rule_payload",
+    "parse_strict_bool",
+    "prepare_upsert_payload",
     "cascade_delete_course",
     "cascade_remove_class",
     "cascade_remove_pool_demand",

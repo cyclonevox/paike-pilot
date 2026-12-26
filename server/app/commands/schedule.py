@@ -71,6 +71,20 @@ class ScheduleCommands:
             seed=seed,
         )
 
+        if result.status in ("UNKNOWN", "MODEL_INVALID"):
+            code = (
+                "SOLVER_UNKNOWN"
+                if result.status == "UNKNOWN"
+                else "SOLVER_MODEL_INVALID"
+            )
+            raise DomainError(
+                code,
+                f"求解器返回 {result.status}，未生成可落库排课方案",
+                {
+                    "solver_status": result.status,
+                    "stats": result.stats.model_dump(mode="json"),
+                },
+            )
         if result.status == "INFEASIBLE":
             raise DomainError(
                 "SCHEDULE_INFEASIBLE",

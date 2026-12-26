@@ -1275,6 +1275,33 @@ def test_infeasible_or_unplaced_triggers_diagnose_and_surfaces_conflicts(
     assert "r_hard_existing" in dry_payload["report"]["conflict_notes"]
 
 
+@pytest.mark.parametrize("status", ["UNKNOWN", "MODEL_INVALID"])
+def test_dry_run_unknown_or_model_invalid_reports_verifier_not_passed(
+    status: str,
+) -> None:
+    ports = MemoryPorts()
+    ports.seed_basic()
+    solver = StubSolver()
+    solver.force_result = SolveResult(
+        status=status,
+        placements=[],
+        unplaced=[],
+        soft_penalties=[],
+        total_soft_penalty=0,
+        stats=SolveStats(status=status, wall_time_sec=0.01),
+        conflict_rule_ids=[],
+    )
+    runtime, _, _, _ = make_runtime(ports, [], solver=solver)
+    outcome = runtime.executor.execute(
+        "dry_run_solve",
+        {"candidate_mutations": [upsert_rule_mutation("r_extra_soft", hard=False)]},
+    )
+    assert outcome["ok"] is True
+    report = outcome["report"]
+    assert report["status"] == status
+    assert report["verifier_passed"] is False
+
+
 def _bad_hard_rule_violation(
     *,
     events: list[Event],
@@ -1725,9 +1752,8 @@ def test_dry_run_invalid_mutation_returns_structured_error_without_db_write():
         }],
     })
     assert invalid_rule["ok"] is False
-    assert invalid_rule["error"]["code"] == "INVALID_MUTATION"
-    assert invalid_rule["error"]["details"]["mutation_index"] == 0
-    assert invalid_rule["error"]["details"]["op"] == "upsert_rule"
+    assert invalid_rule["error"]["code"] == "INVALID_RULE"
+    assert invalid_rule["error"]["details"]["errors"]
     assert solver.solve_calls == []
     assert ports.apply_calls == []
 
@@ -1739,7 +1765,7 @@ def test_dry_run_invalid_mutation_returns_structured_error_without_db_write():
         }],
     })
     assert missing_rule["ok"] is False
-    assert missing_rule["error"]["code"] == "INVALID_MUTATION"
+    assert missing_rule["error"]["code"] == "RULE_NOT_FOUND"
     assert "r_missing" in missing_rule["error"]["detail"]
 
     bad_op = executor.execute("dry_run_solve", {
@@ -1760,7 +1786,7 @@ def test_dry_run_invalid_mutation_returns_structured_error_without_db_write():
         }],
     })
     assert bad_toggle["ok"] is False
-    assert bad_toggle["error"]["code"] == "INVALID_MUTATION"
+    assert bad_toggle["error"]["code"] == "INVALID_PAYLOAD"
     assert solver.solve_calls == []
 
     good_mutation = upsert_rule_mutation("r_memory_only", hard=False)

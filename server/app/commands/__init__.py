@@ -30,10 +30,14 @@ from ..domain.ports import (
     ScheduleRunRecord,
     SolverPort,
     VerifierPort,
-    extract_mutation_id,
     unwrap_mutation_payload,
 )
 from ..domain.rules import Rule
+from ..domain.semantics import (
+    extract_target_id,
+    parse_strict_bool,
+    prepare_upsert_payload,
+)
 from ..infra import connect_v2, get_settings, init_v2_db
 from ..queries.views import SQLiteQueryService
 from . import roster
@@ -50,17 +54,6 @@ def _invalid_payload(op: str, errors: Any) -> DomainError:
         f"{op} 参数校验失败：{msg}",
         {"errors": error_list},
     )
-
-
-def _payload_id(op: str, payload: dict[str, Any], *keys: str) -> str:
-    value = extract_mutation_id(payload, *keys)
-    if value is None:
-        raise DomainError(
-            "INVALID_PAYLOAD",
-            f"变更 {op} 缺少有效字段：{'/'.join(keys)}",
-            {"op": op, "payload": payload},
-        )
-    return value
 
 
 def _parse_model(op: str, cls: Any, payload: dict[str, Any]) -> Any:
@@ -206,59 +199,61 @@ class SQLiteCommandService:
             )
         elif op == "upsert_teacher":
             roster.upsert_teacher(
-                conn, _parse_model(op, Teacher, unwrap_mutation_payload(op, payload))
+                conn,
+                _parse_model(op, Teacher, prepare_upsert_payload(op, payload)),
             )
         elif op == "delete_teacher":
-            roster.delete_teacher(
-                conn, TeacherId(_payload_id(op, payload, "teacher_id"))
-            )
+            teacher_id = TeacherId(extract_target_id(payload, "teacher_id"))
+            roster.delete_teacher(conn, teacher_id)
         elif op == "upsert_class":
             roster.upsert_class(
-                conn, _parse_model(op, ClassGroup, unwrap_mutation_payload(op, payload))
+                conn,
+                _parse_model(op, ClassGroup, prepare_upsert_payload(op, payload)),
             )
         elif op == "delete_class":
-            roster.delete_class(
-                conn, ClassId(_payload_id(op, payload, "class_id"))
-            )
+            class_id = ClassId(extract_target_id(payload, "class_id"))
+            roster.delete_class(conn, class_id)
         elif op == "upsert_course":
             roster.upsert_course(
-                conn, _parse_model(op, Course, unwrap_mutation_payload(op, payload))
+                conn,
+                _parse_model(op, Course, prepare_upsert_payload(op, payload)),
             )
         elif op == "delete_course":
-            roster.delete_course(
-                conn, CourseId(_payload_id(op, payload, "course_id"))
-            )
+            course_id = CourseId(extract_target_id(payload, "course_id"))
+            roster.delete_course(conn, course_id)
         elif op == "upsert_resource_pool":
             roster.upsert_resource_pool(
                 conn,
-                _parse_model(op, ResourcePool, unwrap_mutation_payload(op, payload)),
+                _parse_model(op, ResourcePool, prepare_upsert_payload(op, payload)),
             )
         elif op == "delete_resource_pool":
-            roster.delete_resource_pool(
-                conn, ResourcePoolId(_payload_id(op, payload, "pool_id"))
-            )
+            pool_id = ResourcePoolId(extract_target_id(payload, "pool_id"))
+            roster.delete_resource_pool(conn, pool_id)
         elif op == "upsert_event":
             roster.upsert_event(
-                conn, _parse_model(op, Event, unwrap_mutation_payload(op, payload))
+                conn,
+                _parse_model(op, Event, prepare_upsert_payload(op, payload)),
             )
         elif op == "delete_event":
-            roster.delete_event(
-                conn, EventId(_payload_id(op, payload, "event_id"))
-            )
+            event_id = EventId(extract_target_id(payload, "event_id"))
+            roster.delete_event(conn, event_id)
         elif op == "upsert_rule":
-            rule_ops.upsert_rule(conn, unwrap_mutation_payload(op, payload))
+            rule_ops.upsert_rule(conn, prepare_upsert_payload(op, payload))
         elif op == "toggle_rule":
-            rule_id = RuleId(_payload_id(op, payload, "rule_id"))
-            if "enabled" not in payload:
-                raise DomainError("INVALID_PAYLOAD", f"变更 {op} 缺少字段：enabled")
-            rule_ops.toggle_rule(conn, rule_id, enabled=bool(payload["enabled"]))
+            rule_id = RuleId(extract_target_id(payload, "rule_id"))
+            enabled = parse_strict_bool(payload, "enabled", required=True)
+            rule_ops.toggle_rule(conn, rule_id, enabled=enabled)
         elif op == "delete_rule":
-            rule_ops.delete_rule(conn, RuleId(_payload_id(op, payload, "rule_id")))
+            rule_id = RuleId(extract_target_id(payload, "rule_id"))
+            rule_ops.delete_rule(conn, rule_id)
         elif op == "apply_presets":
+            overwrite = parse_strict_bool(
+                payload, "overwrite_existing", required=False, default=False
+            )
             rule_ops.apply_default_presets(
                 conn,
                 get_settings(conn),
-                overwrite_existing=bool(payload.get("overwrite_existing", False)),
+                overwrite_existing=overwrite,
             )
         else:  # pragma: no cover - MutationOp is a closed Literal
             raise DomainError("INVALID_PAYLOAD", f"未知变更操作：{op}")

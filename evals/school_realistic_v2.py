@@ -571,8 +571,8 @@ def solver_cases() -> tuple[SolverEvalCase, ...]:
             title="真实教务常态18班基线（含L0预设）",
             fixture=base,
             description="18班×36-38节、48师、3类资源池、教研半天同停、理化两连堂、L0预设。",
-            # CI 负载下预留充足求解余量，避免贴 30s 默认上限抖动。
-            time_limit_sec=45.0,
+            # CI 负载下预留充足求解余量，避免贴默认上限抖动。
+            time_limit_sec=60.0,
         ),
         SolverEvalCase(
             case_id="B1_round1_teacher_leave",

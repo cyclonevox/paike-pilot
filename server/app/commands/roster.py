@@ -277,13 +277,22 @@ def save_session(
         sess.pending_proposal.model_dump_json() if sess.pending_proposal is not None else None
     )
     conn.execute(
-        "INSERT INTO agent_sessions(session_id, status, messages_json, pending_proposal_json, updated_at) "
-        "VALUES (?, ?, ?, ?, ?) "
+        "INSERT INTO agent_sessions(session_id, status, messages_json, "
+        "pending_proposal_json, guardrail_cursor, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?) "
         "ON CONFLICT(session_id) DO UPDATE SET status = excluded.status, "
         "messages_json = excluded.messages_json, "
         "pending_proposal_json = excluded.pending_proposal_json, "
+        "guardrail_cursor = excluded.guardrail_cursor, "
         "updated_at = excluded.updated_at",
-        (sess.session_id, sess.status, messages_json, pending_json, updated_at),
+        (
+            sess.session_id,
+            sess.status,
+            messages_json,
+            pending_json,
+            int(sess.guardrail_cursor),
+            updated_at,
+        ),
     )
     return sess.model_copy(update={"updated_at": updated_at})
 

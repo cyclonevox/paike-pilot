@@ -313,5 +313,6 @@ class SQLiteQueryService:
             status=row["status"],
             messages=messages,
             pending_proposal=pending,
+            guardrail_cursor=int(row.get("guardrail_cursor") or 0),
             updated_at=row["updated_at"] or "",
         )

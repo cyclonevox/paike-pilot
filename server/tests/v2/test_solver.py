@@ -16,6 +16,8 @@ from app.domain import (
     SequenceRule,
     Settings,
     SlotSelector,
+    SolveResult,
+    SolveStats,
     UnplacedItem,
     Violation,
     build_default_school_presets,
@@ -1040,3 +1042,48 @@ def test_hard_block_partial_mode_infeasible_when_teacher_fully_blocked():
         and v.severity == "hard"
         for v in rep.violations
     )
+
+
+def test_phase2b_unknown_falls_back_to_min_miss_partial(monkeypatch) -> None:
+    from app.solver import cpsat
+
+    settings = Settings(days_per_week=2, periods_per_day=3, morning_periods=2)
+    ev = make_event("ev1", "数学", ("c1",), ("t1",), weekly_count=2)
+    placement = Placement(
+        event_id="ev1",
+        class_ids=("c1",),
+        teacher_ids=("t1",),
+        day=1,
+        period=1,
+    )
+    min_miss = SolveResult(
+        status="PARTIAL",
+        placements=[placement],
+        unplaced=[UnplacedItem(event_id="ev1", missing=1, reason="预算不足")],
+        stats=SolveStats(status="PARTIAL", wall_time_sec=0.01),
+    )
+    responses = iter([
+        SolveResult(
+            status="INFEASIBLE",
+            stats=SolveStats(status="INFEASIBLE", wall_time_sec=0.01),
+        ),
+        min_miss,
+        SolveResult(
+            status="UNKNOWN",
+            stats=SolveStats(status="UNKNOWN", wall_time_sec=0.01),
+        ),
+    ])
+    calls: list[dict] = []
+
+    def fake_solve_pass(*args, **kwargs) -> SolveResult:
+        calls.append(kwargs)
+        return next(responses)
+
+    monkeypatch.setattr(cpsat, "_solve_pass", fake_solve_pass)
+    result = solve([ev], [], settings, allow_partial=True, time_limit_sec=1.0)
+
+    assert len(calls) == 3
+    assert calls[2]["hint_placements"] == [placement]
+    assert result.status == "PARTIAL"
+    assert result.placements == [placement]
+    assert result.unplaced == [UnplacedItem(event_id="ev1", missing=1, reason="预算不足")]

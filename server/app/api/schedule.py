@@ -124,11 +124,21 @@ def diagnose_schedule(
         else:
             reason = "physical_overload"
             message = "物理容量或课时总量超载，非某条硬规则冲突"
-    else:
+    elif stats.status == "UNKNOWN":
         status = "unknown"
         feasible = False
         reason = "solver_unknown"
         message = "求解器超时或未判定可行性"
+    elif stats.status == "MODEL_INVALID":
+        status = "model_invalid"
+        feasible = False
+        reason = "model_invalid"
+        message = "求解模型无效（MODEL_INVALID）"
+    else:
+        status = "unknown"
+        feasible = False
+        reason = "solver_unknown"
+        message = f"求解器返回非可行/未判定状态：{stats.status}"
     return {
         "status": status,
         "feasible": feasible,

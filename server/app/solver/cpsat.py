@@ -500,9 +500,9 @@ def _add_sequence(
     periods = settings.periods_per_day
 
     if rule.mode == "block":
-        if rule.hard:
-            return
         matched = [ev for ev in events if rule.selector.matches(ev)]
+        if not matched:
+            return
         max_start = periods - rule.size + 1
         for ev in matched:
             bvars: dict[tuple[int, int], cp_model.IntVar] = {}
@@ -522,6 +522,16 @@ def _add_sequence(
                     ]
                     if len(covering) > 1:
                         model.Add(sum(covering) <= 1)
+            if rule.hard:
+                if bvars:
+                    ct = model.Add(sum(bvars.values()) >= rule.min_blocks)
+                    if enforce_lit is not None:
+                        ct.OnlyEnforceIf(enforce_lit)
+                else:
+                    falsified = model.AddBoolOr([])
+                    if enforce_lit is not None:
+                        falsified.OnlyEnforceIf(enforce_lit)
+                continue
             shortfall = model.NewIntVar(
                 0, rule.min_blocks, f"sblk_short_{rule.id}_{ev.id}"
             )
@@ -1009,8 +1019,15 @@ def _solve_pass(
             num_conflicts=solver.NumConflicts(),
             objective_value=None,
         )
+        passthrough_status: Literal["INFEASIBLE", "UNKNOWN", "MODEL_INVALID"] = (
+            "UNKNOWN"
+            if status_name == "UNKNOWN"
+            else "MODEL_INVALID"
+            if status_name == "MODEL_INVALID"
+            else "INFEASIBLE"
+        )
         return SolveResult(
-            status="INFEASIBLE",
+            status=passthrough_status,
             placements=[],
             unplaced=[],
             soft_penalties=[],
@@ -1187,7 +1204,7 @@ def solve(
         seed=seed,
         custom_rules=custom_rules,
     )
-    if min_miss_res.status == "INFEASIBLE":
+    if min_miss_res.status not in ("OPTIMAL", "FEASIBLE", "PARTIAL"):
         return min_miss_res
 
     min_unplaced = sum(u.missing for u in min_miss_res.unplaced)
@@ -1209,7 +1226,9 @@ def solve(
         seed=seed,
         custom_rules=custom_rules,
     )
-    if final_res.status == "INFEASIBLE":
+    if final_res.status == "MODEL_INVALID":
+        return final_res
+    if final_res.status in ("INFEASIBLE", "UNKNOWN"):
         return min_miss_res
 
     total_wall = time.perf_counter() - t_total
@@ -1283,7 +1302,7 @@ def diagnose_conflicts(
             all_sb = [
                 sb[(ev.id, d, p)]
                 for d in range(1, days + 1)
-                for p in range(1, periods - b_size + 1)
+                for p in range(1, periods - b_size + 2)
             ]
             lit = assumptions[b_rule_id]
             if all_sb:

@@ -258,7 +258,9 @@ class ScheduleDiff(_FrozenModel):
 
 
 class SolveResult(_FrozenModel):
-    status: Literal["OPTIMAL", "FEASIBLE", "PARTIAL", "INFEASIBLE"]
+    status: Literal[
+        "OPTIMAL", "FEASIBLE", "PARTIAL", "INFEASIBLE", "UNKNOWN", "MODEL_INVALID"
+    ]
     placements: list[Placement] = Field(default_factory=list)
     unplaced: list[UnplacedItem] = Field(default_factory=list)
     soft_penalties: list[SoftPenaltyItem] = Field(default_factory=list)
@@ -269,8 +271,8 @@ class SolveResult(_FrozenModel):
 
     @model_validator(mode="after")
     def _check_status_invariants(self) -> SolveResult:
-        if self.status == "INFEASIBLE" and self.placements:
-            raise ValueError("INFEASIBLE 结果不得包含 placements")
+        if self.status in ("INFEASIBLE", "UNKNOWN", "MODEL_INVALID") and self.placements:
+            raise ValueError(f"{self.status} 结果不得包含 placements")
         if self.status in ("OPTIMAL", "FEASIBLE") and self.unplaced:
             raise ValueError(f"{self.status} 结果不得包含 unplaced")
         if self.status == "PARTIAL" and not self.unplaced:

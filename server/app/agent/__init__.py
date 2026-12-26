@@ -4,6 +4,8 @@ from .guardrails import (
     audit_proposal_warnings,
     forced_dry_run_required,
     fuzzy_preference_guardrail,
+    has_explicit_hard_signal,
+    has_fuzzy_preference_signal,
     verifier_failure_feedback,
 )
 from .llm_client import (
@@ -55,6 +57,8 @@ __all__ = [
     "audit_proposal_warnings",
     "forced_dry_run_required",
     "fuzzy_preference_guardrail",
+    "has_explicit_hard_signal",
+    "has_fuzzy_preference_signal",
     "mutation_fingerprint",
     "normalize_mutations",
     "resolve_llm_config",

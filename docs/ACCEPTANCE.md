@@ -23,16 +23,25 @@
 ## 1b. 倒三角信任金字塔（Inverse Trust Pyramid）门禁
 
 - **Layer 1 非法状态不可表示**：语义 ID 品牌类型（`TeacherId/ClassId/CourseId/ResourcePoolId/
-  EventId/RuleId/RunId/SessionId`）；`AgentSessionRecord`（waiting_approval ⇔ pending_proposal）；
-  `SolveResult`（INFEASIBLE 空 placements；OPTIMAL/FEASIBLE 空 unplaced；PARTIAL 必有 unplaced）；
+  EventId/RuleId/RunId/SessionId`）；`AgentSessionRecord`（waiting_approval ⇔ pending_proposal，
+  `guardrail_cursor` 仅服务端 approve/reject 推进）；`SolveResult`（INFEASIBLE 空 placements；
+  OPTIMAL/FEASIBLE 空 unplaced；PARTIAL 必有 unplaced）；
   `VerifyReport.passed` 严格等价于无 `severity=="hard"` violation。
 - **Layer 1 确定性防偏护栏**：`app/agent/guardrails.py` 统一收口
   模糊偏好硬写拦截（`GUARDRAIL_FUZZY_HARD_RULE` + 自纠重试，步数耗尽绝不放行）、
-  裸奔提案强制沙箱试算、独立校验硬阻断、硬规则改动/高扰动/缺排结构化告警。
+  统一 `extract_target_id`/`parse_strict_bool` 控制字段校验、裸奔提案强制沙箱试算、
+  独立校验硬阻断、硬规则改动（含 apply_presets 覆盖硬规则）/高扰动/缺排结构化告警。
 - **Layer 2 架构边界（`scripts/arch_lint.py` 9 条门禁 + `--self-test`）**：
-  domain 零框架/IO；verifier 独立；solver 纯核；commands/queries 协议隔离；
-  agent 只走端口；api 薄路由壳；Layer-3 篇幅预算；Tier-1 规则在 solver/verifier 成对完备；
-  禁止导入旧 v1 残留模块（`app.scheduler`/`app.constraint_ir`/`app.v2_proto`/`harness`）。
+  1) `app.domain` 禁 `fastapi/starlette/sqlite3/ortools/httpx/openpyxl` 及
+  `app.infra/solver/verifier/commands/queries/io/agent/api`；
+  2) `app.verifier` 禁 `app.solver`/`ortools`；
+  3) `app.solver` 禁 `sqlite3`/`fastapi` 及 `app.infra`/`app.agent`/`app.api`；
+  4) `app.commands`/`app.queries` 禁 `fastapi` 及 `app.solver`/`app.verifier`；
+  5) `app.agent` 禁 `sqlite3`/`fastapi` 及 `app.infra`/`app.solver`/`app.verifier`；
+  6) `app.api` 禁 `sqlite3`/`ortools`；
+  7) Layer-3 篇幅预算（`SYSTEM_PROMPT` ≤50 行且 ≤1600 字符；`AGENTS.md` ≤80 行）；
+  8) Tier-1 5 类原语在 `solver/cpsat.py` 与 `verifier/checker.py` 成对显式分支；
+  9) 全仓禁止导入旧 v1 残留模块 `app.scheduler`/`app.constraint_ir`/`app.v2_proto`/`harness`。
 - **Layer 3 篇幅预算（arch_lint 硬门禁）**：`SYSTEM_PROMPT` ≤50 行且 ≤1600 字符；`AGENTS.md` ≤80 行。
 - **Encode Lessons in Structure**：同一问题提醒第二次必须下沉代码/类型/门禁/单测，禁止堆文字规则。
 

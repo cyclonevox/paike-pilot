@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -18,9 +19,16 @@ from ..domain import (
     Rule,
     RuleId,
     RunId,
+    Settings,
+    build_default_school_presets,
     dump_rule,
     parse_rule,
     unwrap_mutation_payload,
+)
+from ..domain.semantics import (
+    extract_target_id,
+    parse_strict_bool,
+    prepare_upsert_payload,
 )
 
 GUARDRAIL_FUZZY_HARD_RULE = "GUARDRAIL_FUZZY_HARD_RULE"
@@ -43,7 +51,7 @@ FUZZY_PREFERENCE_SIGNALS: tuple[str, ...] = (
     "能少",
 )
 
-# 明确强制词：出现任一则允许硬约束
+# 明确强制词：出现任一（且未被否定前缀修饰）则允许硬约束
 EXPLICIT_HARD_SIGNALS: tuple[str, ...] = (
     "必须",
     "绝对",
@@ -57,7 +65,43 @@ EXPLICIT_HARD_SIGNALS: tuple[str, ...] = (
     "禁止",
 )
 
+_CLAUSE_SPLIT_RE = re.compile(
+    r"[，,。；;！？!?、\n]|但是|不过|可是|而是|然而|并且|同时|而且|但"
+)
+_ADJACENT_NEGATION_RE = re.compile(
+    r"(?:[不非未没勿莫无]|(?<![级类区特分个识性差告])别)$"
+)
+_NEGATION_CONTEXT_RE = re.compile(
+    r"没有|并非|不是|不要|不必|不用|无需|无须|不得|不准|不能|不许|"
+    r"不要求|不需要|不希望|不想|不愿|不确定|不管|绝不|切勿|未要求|未必|"
+    r"没要求|没必要|千万别|最好别|"
+    r"(?<![级类区特分个识性差告])"
+    r"(?:别搞|别那么|别这么|别太|别用|别设|别做|别排成|别当成|别要求|别再)"
+)
+_POST_NEGATION_RE = re.compile(
+    r"^(?:要求|规定|限制|约束|条件|规则|指标|安排)?(?:的)?(?:话)?"
+    r"(?:就|也|都|倒|还是|先|可以)?"
+    r"(?:不必|不需要|不用|不要|算了|不作要求|不做要求|没必要|无须|无需|免了|"
+    r"非必需|不强制)"
+)
+
 DryRunCache = dict[str, tuple[DryRunReport, RunId | None]]
+
+_MUTATION_TARGET_KEYS: dict[str, str] = {
+    "upsert_teacher": "teacher_id",
+    "upsert_class": "class_id",
+    "upsert_course": "course_id",
+    "upsert_resource_pool": "pool_id",
+    "upsert_event": "event_id",
+    "upsert_rule": "rule_id",
+    "delete_teacher": "teacher_id",
+    "delete_class": "class_id",
+    "delete_course": "course_id",
+    "delete_resource_pool": "pool_id",
+    "delete_event": "event_id",
+    "delete_rule": "rule_id",
+    "toggle_rule": "rule_id",
+}
 
 
 def has_fuzzy_preference_signal(user_message: str) -> bool:
@@ -66,29 +110,72 @@ def has_fuzzy_preference_signal(user_message: str) -> bool:
 
 
 def has_explicit_hard_signal(user_message: str) -> bool:
+    """Detect explicit mandate per clause, respecting word-level negation scope."""
     text = user_message or ""
-    return any(signal in text for signal in EXPLICIT_HARD_SIGNALS)
+    for clause in _CLAUSE_SPLIT_RE.split(text):
+        clause = clause.strip()
+        if not clause:
+            continue
+        for signal in EXPLICIT_HARD_SIGNALS:
+            start = 0
+            while True:
+                idx = clause.find(signal, start)
+                if idx == -1:
+                    break
+                end = idx + len(signal)
+                prefix = clause[:idx]
+                negated = (
+                    _ADJACENT_NEGATION_RE.search(prefix) is not None
+                    or _NEGATION_CONTEXT_RE.search(prefix) is not None
+                    or _POST_NEGATION_RE.match(clause[end:]) is not None
+                )
+                if not negated:
+                    return True
+                start = end
+    return False
 
 
-def _rule_source(payload: Mapping[str, Any]) -> dict[str, Any] | str:
-    """Extract a rule payload from bare fields, {"rule": ...} wrapper or rule_json."""
-    if isinstance(payload.get("rule_json"), str):
-        return str(payload["rule_json"])
-    unwrapped = unwrap_mutation_payload("upsert_rule", dict(payload))
-    nested = unwrapped.get("rule")
-    if isinstance(nested, dict):
-        return nested
-    return unwrapped
+def _parse_rule_payload(payload: Mapping[str, Any]) -> Rule:
+    return parse_rule(prepare_upsert_payload("upsert_rule", payload))
 
 
 def iter_rule_payloads(mutation: Mutation) -> list[dict[str, Any]]:
-    """从 mutation 中提取规则载荷（兼容直接字段与嵌套 rule / rule_json）。"""
+    """从 mutation 中提取规则载荷（兼容直接字段与单个 rule 包装）。"""
     if mutation.op != "upsert_rule":
         return []
-    source = _rule_source(dict(mutation.payload or {}))
-    if isinstance(source, dict):
-        return [source]
-    return []
+    source = unwrap_mutation_payload("upsert_rule", dict(mutation.payload or {}))
+    return [source]
+
+
+def _validate_mutation_controls(
+    mutations: Sequence[Mutation],
+) -> DomainError | None:
+    """Validate target IDs / strict booleans before any fuzzy-intent decision."""
+    for mutation in mutations:
+        op = mutation.op
+        payload = dict(mutation.payload or {})
+        typed_key = _MUTATION_TARGET_KEYS.get(op)
+        if typed_key is not None:
+            try:
+                if op.startswith("upsert_"):
+                    prepare_upsert_payload(op, payload)
+                else:
+                    extract_target_id(payload, typed_key)
+            except DomainError as exc:
+                return exc
+        if op == "toggle_rule":
+            try:
+                parse_strict_bool(payload, "enabled", required=True)
+            except DomainError as exc:
+                return exc
+        elif op == "apply_presets":
+            try:
+                parse_strict_bool(
+                    payload, "overwrite_existing", required=False, default=False
+                )
+            except DomainError as exc:
+                return exc
+    return None
 
 
 def _context_signal_state(texts: Sequence[str]) -> str:
@@ -111,15 +198,20 @@ def fuzzy_preference_guardrail(
 ) -> DomainError | None:
     """模糊偏好上下文存在且无后续明确强制词覆盖时，拦截 hard=True 规则提案。
 
-    - 解析规则使用 parse_rule，覆盖省略 hard 默认 True、hard=1、hard="true" 等全部写法；
-    - 上下文包含历史用户消息、当前消息、提案 summary 与 rule.note，按时间顺序判定
-      「明确强制词覆盖」；
-    - 直接调用 ToolExecutor 时即使缺少用户消息，也会审计 summary 与 rule.note。
+    - 统一调用 extract_target_id / parse_strict_bool 校验 mutation 控制字段；
+    - 解析规则使用 parse_rule，覆盖省略 hard 默认 True、hard=1、hard="true" 等写法；
+    - 有用户消息（对话路径）时仅以用户消息（含跨轮）判定意图，绝不扫描模型生成的
+      summary/rule.note；无用户消息（直接 ToolExecutor 调用）时逐条审计 summary 与
+      rule.note：任一文本含模糊词且自身不含明确强制词即拦截。
     """
+    control_error = _validate_mutation_controls(mutations)
+    if control_error is not None:
+        return control_error
+
     user_texts = (
-        [user_message] if isinstance(user_message, str) else [
-            str(item) for item in user_message if str(item).strip()
-        ]
+        [user_message]
+        if isinstance(user_message, str)
+        else [str(item) for item in user_message if str(item).strip()]
     )
     user_texts = [text for text in user_texts if text.strip()]
     existing_by_id = {rule.id: rule for rule in existing_rules}
@@ -130,41 +222,47 @@ def fuzzy_preference_guardrail(
         payload = dict(mutation.payload or {})
         if mutation.op == "upsert_rule":
             try:
-                rule = parse_rule(_rule_source(payload))
-            except DomainError:
+                rule = _parse_rule_payload(payload)
+            except DomainError as exc:
+                if exc.code in ("CONFLICTING_TARGET_ID", "INVALID_PAYLOAD"):
+                    raise
                 continue
             if rule.note.strip():
                 notes.append(rule.note)
             if rule.hard is True and str(rule.id) not in hard_rule_ids:
                 hard_rule_ids.append(str(rule.id))
         elif mutation.op == "toggle_rule":
-            raw_id = payload.get("rule_id") or payload.get("id")
-            existing = existing_by_id.get(RuleId(str(raw_id))) if raw_id else None
+            rule_id = RuleId(extract_target_id(payload, "rule_id"))
+            enabled = parse_strict_bool(payload, "enabled", required=True)
+            existing = existing_by_id.get(rule_id)
             if (
                 existing is not None
                 and existing.hard
-                and payload.get("enabled") is True
+                and enabled
                 and str(existing.id) not in hard_rule_ids
             ):
                 hard_rule_ids.append(str(existing.id))
 
-    context_texts = list(user_texts)
-    if summary.strip():
-        context_texts.append(summary)
-    context_texts.extend(notes)
     if not hard_rule_ids:
         return None
-    user_state = _context_signal_state(user_texts)
-    if user_state == "explicit":
-        # 用户后续明确改口强制（必须/绝对/严禁/硬性等）覆盖先前模糊偏好
-        return None
-    if user_state == "none":
-        # 无用户口语线索时（如直接调用 ToolExecutor），审计 summary 与 rule.note
-        fallback_state = _context_signal_state(
-            ([summary] if summary.strip() else []) + notes
-        )
-        if fallback_state != "fuzzy":
+
+    if user_texts:
+        if _context_signal_state(user_texts) != "fuzzy":
             return None
+    else:
+        texts = ([summary] if summary.strip() else []) + notes
+        fuzzy_hit = any(
+            has_fuzzy_preference_signal(text) and not has_explicit_hard_signal(text)
+            for text in texts
+        )
+        if not fuzzy_hit:
+            return None
+
+    context_texts = list(user_texts)
+    if not context_texts:
+        if summary.strip():
+            context_texts.append(summary)
+        context_texts.extend(notes)
     raw_user_text = "\n".join(user_texts) if user_texts else "\n".join(context_texts)
     return DomainError(
         GUARDRAIL_FUZZY_HARD_RULE,
@@ -212,22 +310,12 @@ def verifier_failure_feedback(report: DryRunReport) -> dict[str, Any] | None:
     }
 
 
-def _try_extract_id(payload: dict[str, Any], key: str) -> str | None:
-    value = payload.get(key)
-    if isinstance(value, str) and value.strip():
-        return value.strip()
-    if key == "rule_id":
-        other = payload.get("id")
-        if isinstance(other, str) and other.strip():
-            return other.strip()
-    return None
-
-
 def audit_proposal_warnings(
     mutations: Sequence[Mutation],
     *,
     existing_rules: Sequence[Rule],
     dry_run: DryRunReport,
+    settings: Settings | None = None,
 ) -> list[str]:
     """代码级确定性防偏审计：高扰动、不可行/缺排、修改/移除已有硬规则。"""
     warnings: list[str] = []
@@ -264,21 +352,32 @@ def audit_proposal_warnings(
     for mutation in mutations:
         payload = dict(mutation.payload or {})
         if mutation.op == "delete_rule":
-            raw_rule_id = _try_extract_id(payload, "rule_id")
-            rule_id = RuleId(raw_rule_id) if raw_rule_id else None
-            existing = existing_by_id.get(rule_id) if rule_id is not None else None
+            try:
+                rule_id = RuleId(extract_target_id(payload, "rule_id"))
+            except DomainError as exc:
+                if exc.code in ("CONFLICTING_TARGET_ID", "INVALID_PAYLOAD"):
+                    raise
+                continue
+            existing = existing_by_id.get(rule_id)
             if existing is not None and existing.hard:
                 hard_actions[existing.id] = "删除"
         elif mutation.op == "toggle_rule":
-            raw_rule_id = _try_extract_id(payload, "rule_id")
-            rule_id = RuleId(raw_rule_id) if raw_rule_id else None
-            existing = existing_by_id.get(rule_id) if rule_id is not None else None
-            if existing is not None and existing.hard and payload.get("enabled") is False:
+            try:
+                rule_id = RuleId(extract_target_id(payload, "rule_id"))
+                enabled = parse_strict_bool(payload, "enabled", required=True)
+            except DomainError as exc:
+                if exc.code in ("CONFLICTING_TARGET_ID", "INVALID_PAYLOAD"):
+                    raise
+                continue
+            existing = existing_by_id.get(rule_id)
+            if existing is not None and existing.hard and enabled is False:
                 hard_actions[existing.id] = "停用"
         elif mutation.op == "upsert_rule":
             try:
-                new_rule = parse_rule(_rule_source(payload))
-            except DomainError:
+                new_rule = _parse_rule_payload(payload)
+            except DomainError as exc:
+                if exc.code in ("CONFLICTING_TARGET_ID", "INVALID_PAYLOAD"):
+                    raise
                 continue
             existing = existing_by_id.get(new_rule.id)
             if existing is None or not existing.hard:
@@ -289,6 +388,23 @@ def audit_proposal_warnings(
                 hard_actions[new_rule.id] = "降级为软约束"
             elif dump_rule(new_rule) != dump_rule(existing):
                 hard_actions[new_rule.id] = "修改"
+        elif mutation.op == "apply_presets":
+            overwrite = parse_strict_bool(
+                payload, "overwrite_existing", required=False, default=False
+            )
+            if not overwrite:
+                continue
+            presets = {
+                preset.id: preset
+                for preset in build_default_school_presets(settings or Settings())
+            }
+            for rule in existing_rules:
+                if not rule.hard or rule.id not in presets:
+                    continue
+                preset = presets[rule.id]
+                hard_actions[rule.id] = (
+                    "修改（降级为预设软约束）" if not preset.hard else "修改"
+                )
     if hard_actions:
         descriptions: list[str] = []
         for rule_id, action in hard_actions.items():

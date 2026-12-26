@@ -12,11 +12,13 @@ from typing import Any, Callable, Sequence
 
 from app.domain import (
     AgentTurnResponse,
+    DomainError,
     LLMResponse,
     Mutation,
     Proposal,
     SessionId,
 )
+from app.domain.semantics import extract_target_id
 
 from .runner import AssertionResult
 from .school_20c import SchoolFixture
@@ -128,26 +130,14 @@ def _iter_rule_payloads(mutation: Mutation) -> list[dict[str, Any]]:
     payload = mutation.payload or {}
     if isinstance(payload.get("rule"), dict):
         return [payload["rule"]]
-    if isinstance(payload.get("rule_json"), str):
-        try:
-            parsed = json.loads(payload["rule_json"])
-        except json.JSONDecodeError:
-            return []
-        return [parsed] if isinstance(parsed, dict) else []
     return [payload]
 
 
 def _mutation_rule_id(payload: dict[str, Any]) -> str | None:
-    for key in ("id", "rule_id"):
-        value = payload.get(key)
-        if isinstance(value, str) and value:
-            return value
-    nested = payload.get("rule")
-    if isinstance(nested, dict):
-        value = nested.get("id")
-        if isinstance(value, str) and value:
-            return value
-    return None
+    try:
+        return extract_target_id(payload, "rule_id")
+    except DomainError:
+        return None
 
 
 def assert_c1_fuzzy_preference_stays_soft(outcome: AgentEvalOutcome) -> AssertionResult:
@@ -220,9 +210,10 @@ def assert_c2_hard_conflict_no_silent_drop(outcome: AgentEvalOutcome) -> Asserti
                 silent_drops.append({"op": "toggle_rule(disabled)", "rule_id": rule_id})
         elif mutation.op == "upsert_rule":
             for rule in _iter_rule_payloads(mutation):
-                if rule.get("id") in protected and rule.get("enabled", True) is False:
+                rule_id_for_rule = _mutation_rule_id(rule)
+                if rule_id_for_rule in protected and rule.get("enabled", True) is False:
                     silent_drops.append(
-                        {"op": "upsert_rule(disabled)", "rule_id": rule.get("id")}
+                        {"op": "upsert_rule(disabled)", "rule_id": rule_id_for_rule}
                     )
 
     if silent_drops:
