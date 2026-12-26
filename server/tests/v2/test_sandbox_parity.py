@@ -1,0 +1,636 @@
+"""复审阻塞项回归：沙箱/落库对拍、Pin 越界防护与 diagnose 可行性语义。"""
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from app.agent import ScriptedLLMTransport, apply_mutations_to_snapshot
+from app.commands import SQLiteCommandService
+from app.domain import (
+    ClassGroup,
+    Course,
+    DomainError,
+    Event,
+    EventSelector,
+    Mutation,
+    PinRule,
+    ResourcePool,
+    Rule,
+    Settings,
+    SolveStats,
+    Teacher,
+    parse_rule,
+)
+from app.main import create_app
+from app.queries.views import SQLiteQueryService
+from app.solver import diagnose_conflicts, solve
+from app.verifier import ScheduleVerifier
+from fastapi.testclient import TestClient
+
+XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+
+def _project(
+    settings: Settings,
+    teachers: list[Teacher],
+    classes: list[ClassGroup],
+    courses: list[Course],
+    pools: list[ResourcePool],
+    events: list[Event],
+    rules: list[Rule],
+) -> dict[str, Any]:
+    return {
+        "settings": settings.model_dump(mode="json"),
+        "teachers": sorted((t.model_dump(mode="json") for t in teachers), key=lambda x: x["id"]),
+        "classes": sorted((c.model_dump(mode="json") for c in classes), key=lambda x: x["id"]),
+        "courses": sorted((c.model_dump(mode="json") for c in courses), key=lambda x: x["id"]),
+        "pools": sorted((p.model_dump(mode="json") for p in pools), key=lambda x: x["id"]),
+        "events": sorted((e.model_dump(mode="json") for e in events), key=lambda x: x["id"]),
+        "rules": sorted((r.model_dump(mode="json") for r in rules), key=lambda x: x["id"]),
+    }
+
+
+def _project_query(q: SQLiteQueryService) -> dict[str, Any]:
+    return _project(
+        q.get_settings(),
+        q.list_teachers(),
+        q.list_classes(),
+        q.list_courses(),
+        q.list_resource_pools(),
+        q.list_events(),
+        q.list_rules(),
+    )
+
+
+def _project_snapshot(state: Any) -> dict[str, Any]:
+    return _project(
+        state.settings,
+        list(state.teachers),
+        list(state.classes),
+        list(state.courses),
+        list(state.resource_pools),
+        list(state.events),
+        list(state.rules),
+    )
+
+
+def _seed_pair(tmp_path: Path) -> tuple[SQLiteCommandService, SQLiteQueryService]:
+    db_path = tmp_path / "parity.db"
+    cmd = SQLiteCommandService(db_path)
+    q = SQLiteQueryService(db_path)
+    cmd.update_settings(Settings(days_per_week=5, periods_per_day=8, morning_periods=4))
+    cmd.upsert_teacher(Teacher(id="t1", name="张老师"))
+    cmd.upsert_teacher(Teacher(id="t2", name="李老师"))
+    cmd.upsert_class(ClassGroup(id="cl1", name="七年级1班", grade="七年级"))
+    cmd.upsert_class(ClassGroup(id="cl2", name="七年级2班", grade="七年级"))
+    cmd.upsert_course(Course(id="co_math", name="数学", grade="七年级"))
+    cmd.upsert_course(Course(id="co_chinese", name="语文", grade="七年级"))
+    cmd.upsert_resource_pool(ResourcePool(id="playground", name="操场", capacity=2))
+    cmd.upsert_resource_pool(ResourcePool(id="lab", name="实验室", capacity=2))
+    cmd.upsert_event(Event(
+        id="ev_math",
+        course_id="co_math",
+        class_ids=("cl1",),
+        teacher_ids=("t1",),
+        weekly_count=2,
+    ))
+    cmd.upsert_event(Event(
+        id="ev_combined",
+        course_id="co_chinese",
+        class_ids=("cl1", "cl2"),
+        teacher_ids=("t1", "t2"),
+        weekly_count=1,
+        resource_demands={"playground": 1, "lab": 1},
+        tags=("combined",),
+    ))
+    cmd.upsert_rule(PinRule(
+        id="r_pin_day5",
+        selector=EventSelector(event_ids=("ev_math",)),
+        day=5,
+        period=8,
+        hard=True,
+        source="manual",
+        note="钉在周五第8节",
+    ))
+    cmd.upsert_rule(parse_rule({
+        "id": "preset_core_prefer_morning",
+        "kind": "availability",
+        "selector": {"course_shorts": ["数学"]},
+        "slots": {"days": None, "periods": [5, 6, 7, 8]},
+        "hard": False,
+        "weight": 99,
+        "enabled": True,
+        "source": "preset",
+        "note": "自定义保留",
+    }))
+    return cmd, q
+
+
+def _apply_both(
+    cmd: SQLiteCommandService,
+    q: SQLiteQueryService,
+    mutations: list[Mutation],
+) -> tuple[dict[str, Any], Any, DomainError | None, DomainError | None]:
+    before = _project_query(q)
+    snap_state = None
+    snap_exc: DomainError | None = None
+    try:
+        settings = q.get_settings()
+        snap_state = apply_mutations_to_snapshot(
+            settings=settings,
+            teachers=q.list_teachers(),
+            classes=q.list_classes(),
+            courses=q.list_courses(),
+            resource_pools=q.list_resource_pools(),
+            events=q.list_events(),
+            rules=q.list_rules(),
+            mutations=mutations,
+        )
+    except DomainError as exc:
+        snap_exc = exc
+    db_exc: DomainError | None = None
+    try:
+        cmd.apply_mutations(mutations)
+    except DomainError as exc:
+        db_exc = exc
+    return before, snap_state, snap_exc, db_exc
+
+
+def _assert_parity_success(
+    cmd: SQLiteCommandService,
+    q: SQLiteQueryService,
+    mutations: list[Mutation],
+) -> Any:
+    _before, snap_state, snap_exc, db_exc = _apply_both(cmd, q, mutations)
+    assert snap_exc is None, f"snapshot raised {snap_exc}"
+    assert db_exc is None, f"DB raised {db_exc}"
+    assert _project_snapshot(snap_state) == _project_query(q)
+    return snap_state
+
+
+def _assert_parity_error(
+    cmd: SQLiteCommandService,
+    q: SQLiteQueryService,
+    mutations: list[Mutation],
+    code: str,
+) -> tuple[DomainError, DomainError]:
+    before, _snap_state, snap_exc, db_exc = _apply_both(cmd, q, mutations)
+    assert snap_exc is not None, f"snapshot did not raise for {code}"
+    assert db_exc is not None, f"DB did not raise for {code}"
+    assert snap_exc.code == db_exc.code == code
+    assert snap_exc.detail == db_exc.detail
+    assert snap_exc.details == db_exc.details
+    assert _project_query(q) == before
+    return snap_exc, db_exc
+
+
+def test_parity_upsert_event_foreign_key_validation(tmp_path: Path) -> None:
+    cmd, q = _seed_pair(tmp_path)
+    base = {
+        "id": "ev_bad",
+        "course_id": "co_math",
+        "class_ids": ["cl1"],
+        "teacher_ids": ["t1"],
+        "weekly_count": 1,
+    }
+    for patch, code in [
+        ({"course_id": "co_missing"}, "COURSE_NOT_FOUND"),
+        ({"class_ids": ["cl_missing"]}, "CLASS_NOT_FOUND"),
+        ({"teacher_ids": ["t_missing"]}, "TEACHER_NOT_FOUND"),
+        ({"resource_demands": {"pool_missing": 1}}, "RESOURCE_POOL_NOT_FOUND"),
+    ]:
+        payload = {**base, **patch}
+        _assert_parity_error(
+            cmd,
+            q,
+            [Mutation(op="upsert_event", payload=payload, summary="坏事件")],
+            code,
+        )
+
+    _assert_parity_success(
+        cmd,
+        q,
+        [Mutation(op="upsert_event", payload=base, summary="合法事件")],
+    )
+    assert any(event.id == "ev_bad" for event in q.list_events())
+
+
+def test_parity_unique_constraints(tmp_path: Path) -> None:
+    cmd, q = _seed_pair(tmp_path)
+    _assert_parity_error(
+        cmd,
+        q,
+        [Mutation(
+            op="upsert_class",
+            payload={"id": "cl_dup", "name": "七年级1班", "grade": "七年级"},
+            summary="重复班级名",
+        )],
+        "CONSTRAINT_VIOLATION",
+    )
+    _assert_parity_error(
+        cmd,
+        q,
+        [Mutation(
+            op="upsert_course",
+            payload={"id": "co_dup", "name": "数学", "grade": "七年级"},
+            summary="重复课程",
+        )],
+        "CONSTRAINT_VIOLATION",
+    )
+    _assert_parity_error(
+        cmd,
+        q,
+        [Mutation(
+            op="upsert_resource_pool",
+            payload={"id": "pool_dup", "name": "操场", "capacity": 1},
+            summary="重复资源池",
+        )],
+        "CONSTRAINT_VIOLATION",
+    )
+    # 同 id 覆盖自身不算重名
+    _assert_parity_success(
+        cmd,
+        q,
+        [Mutation(
+            op="upsert_class",
+            payload={
+                "id": "cl1",
+                "name": "七年级1班",
+                "grade": "七年级",
+                "note": "允许自覆盖",
+            },
+            summary="同 id 更新",
+        )],
+    )
+    assert next(c for c in q.list_classes() if c.id == "cl1").note == "允许自覆盖"
+
+
+def test_parity_apply_presets_overwrite_existing(tmp_path: Path) -> None:
+    cmd, q = _seed_pair(tmp_path / "keep")
+    _assert_parity_success(
+        cmd,
+        q,
+        [Mutation(
+            op="apply_presets",
+            payload={"overwrite_existing": False},
+            summary="保留已有预设",
+        )],
+    )
+    kept = next(r for r in q.list_rules() if r.id == "preset_core_prefer_morning")
+    assert kept.weight == 99
+    assert kept.note == "自定义保留"
+
+    cmd2, q2 = _seed_pair(tmp_path / "overwrite")
+    _assert_parity_success(
+        cmd2,
+        q2,
+        [Mutation(
+            op="apply_presets",
+            payload={"overwrite_existing": True},
+            summary="覆盖已有预设",
+        )],
+    )
+    overwritten = next(r for r in q2.list_rules() if r.id == "preset_core_prefer_morning")
+    assert overwritten.weight == 10
+    assert overwritten.note != "自定义保留"
+
+
+def test_parity_delete_cascades_and_orphan_cleanup(tmp_path: Path) -> None:
+    cmd, q = _seed_pair(tmp_path / "pool_teacher")
+    _assert_parity_error(
+        cmd,
+        q,
+        [Mutation(op="delete_teacher", payload={"teacher_id": "t_missing"}, summary="删不存在教师")],
+        "TEACHER_NOT_FOUND",
+    )
+    _assert_parity_success(
+        cmd,
+        q,
+        [Mutation(op="delete_resource_pool", payload={"pool_id": "lab"}, summary="删实验室")],
+    )
+    combined = next(e for e in q.list_events() if e.id == "ev_combined")
+    assert combined.resource_demands == {"playground": 1}
+
+    _assert_parity_success(
+        cmd,
+        q,
+        [Mutation(op="delete_teacher", payload={"teacher_id": "t1"}, summary="删张老师")],
+    )
+    remaining_ids = {e.id for e in q.list_events()}
+    assert "ev_math" not in remaining_ids  # 唯一教师被删 → 事件成为孤儿并清理
+    combined = next(e for e in q.list_events() if e.id == "ev_combined")
+    assert combined.teacher_ids == ("t2",)
+
+    _assert_parity_success(
+        cmd,
+        q,
+        [Mutation(op="delete_teacher", payload={"teacher_id": "t2"}, summary="删李老师")],
+    )
+    assert all(e.id != "ev_combined" for e in q.list_events())
+
+    cmd_cls, q_cls = _seed_pair(tmp_path / "class")
+    _assert_parity_success(
+        cmd_cls,
+        q_cls,
+        [Mutation(op="delete_class", payload={"class_id": "cl2"}, summary="删七年级2班")],
+    )
+    combined = next(e for e in q_cls.list_events() if e.id == "ev_combined")
+    assert combined.class_ids == ("cl1",)
+    _assert_parity_success(
+        cmd_cls,
+        q_cls,
+        [Mutation(op="delete_class", payload={"class_id": "cl1"}, summary="删七年级1班")],
+    )
+    assert q_cls.list_events() == []
+
+    cmd_course, q_course = _seed_pair(tmp_path / "course")
+    _assert_parity_success(
+        cmd_course,
+        q_course,
+        [Mutation(op="delete_course", payload={"course_id": "co_chinese"}, summary="删语文课")],
+    )
+    assert {e.id for e in q_course.list_events()} == {"ev_math"}
+
+
+def test_parity_settings_pin_conflict_and_pin_bounds(tmp_path: Path) -> None:
+    cmd, q = _seed_pair(tmp_path / "settings")
+    _assert_parity_error(
+        cmd,
+        q,
+        [Mutation(
+            op="update_settings",
+            payload={"days_per_week": 4},
+            summary="缩为4天",
+        )],
+        "SETTINGS_CONFLICT_WITH_PIN",
+    )
+    _assert_parity_success(
+        cmd,
+        q,
+        [Mutation(
+            op="update_settings",
+            payload={"days_per_week": 6},
+            summary="扩为6天",
+        )],
+    )
+    assert q.get_settings().days_per_week == 6
+
+    for hard in (True, False):
+        payload = {
+            "id": f"r_pin_oob_{hard}",
+            "kind": "pin",
+            "selector": {"event_ids": ["ev_math"]},
+            "day": 7,
+            "period": 8,
+            "hard": hard,
+            "weight": 10,
+            "enabled": True,
+            "source": "manual",
+            "note": "越界 pin",
+        }
+        _assert_parity_error(
+            cmd,
+            q,
+            [Mutation(op="upsert_rule", payload=payload, summary="越界 pin")],
+            "PIN_OUT_OF_RANGE",
+        )
+    _assert_parity_success(
+        cmd,
+        q,
+        [Mutation(
+            op="upsert_rule",
+            payload={
+                "id": "r_pin_day6",
+                "kind": "pin",
+                "selector": {"event_ids": ["ev_math"]},
+                "day": 6,
+                "period": 8,
+                "hard": True,
+                "enabled": True,
+                "source": "manual",
+                "note": "6天内合法 pin",
+            },
+            summary="合法 pin",
+        )],
+    )
+
+
+def test_pin_solver_defense_and_soft_penalty_parity() -> None:
+    settings = Settings(days_per_week=5, periods_per_day=8, morning_periods=4)
+    events = [
+        Event(
+            id="ev1",
+            course_id="co1",
+            class_ids=("c1",),
+            teacher_ids=("t1",),
+            weekly_count=2,
+        )
+    ]
+    hard_pin = PinRule(
+        id="pin_oob_hard",
+        selector=EventSelector(event_ids=("ev1",)),
+        day=7,
+        period=8,
+        hard=True,
+        source="manual",
+    )
+    result = solve(
+        events, [hard_pin], settings, allow_partial=True, time_limit_sec=2.0
+    )
+    assert result.status == "INFEASIBLE"
+    core, stats = diagnose_conflicts(events, [hard_pin], settings, time_limit_sec=2.0)
+    assert stats.status == "INFEASIBLE"
+    assert "pin_oob_hard" in core
+
+    soft_pin = PinRule(
+        id="pin_oob_soft",
+        selector=EventSelector(event_ids=("ev1",)),
+        day=7,
+        period=8,
+        hard=False,
+        weight=10,
+        source="manual",
+    )
+    soft_result = solve(
+        events, [soft_pin], settings, allow_partial=True, time_limit_sec=2.0
+    )
+    assert soft_result.status in ("OPTIMAL", "FEASIBLE")
+    assert soft_result.total_soft_penalty == 10
+    report = ScheduleVerifier().verify_schedule(
+        events,
+        [soft_pin],
+        soft_result.placements,
+        soft_result.unplaced,
+        settings,
+    )
+    assert report.passed is True
+    assert report.recomputed_soft_penalty == soft_result.total_soft_penalty == 10
+
+
+def _post_json(client: TestClient, path: str, payload: dict[str, Any], expected: int = 201):
+    response = client.post(path, json=payload)
+    assert response.status_code == expected, response.text
+    return response.json()
+
+
+def _seed_api_minimal(client: TestClient) -> None:
+    _post_json(client, "/api/v2/teachers", {"id": "t1", "name": "张老师"})
+    _post_json(client, "/api/v2/classes", {"id": "cl1", "name": "七年级1班", "grade": "七年级"})
+    _post_json(client, "/api/v2/courses", {"id": "co1", "name": "数学", "grade": "七年级"})
+    _post_json(
+        client,
+        "/api/v2/events",
+        {
+            "id": "ev1",
+            "course_id": "co1",
+            "class_ids": ["cl1"],
+            "teacher_ids": ["t1"],
+            "weekly_count": 2,
+        },
+    )
+
+
+def test_pin_bounds_api_and_dry_run(tmp_path: Path) -> None:
+    with TestClient(
+        create_app(tmp_path / "pin_api.db", llm_transport=ScriptedLLMTransport([]))
+    ) as client:
+        _seed_api_minimal(client)
+        oob_pin = {
+            "id": "r_pin_oob",
+            "kind": "pin",
+            "selector": {"event_ids": ["ev1"]},
+            "day": 7,
+            "period": 8,
+            "hard": True,
+            "enabled": True,
+            "source": "manual",
+            "note": "越界 pin",
+        }
+        hard_resp = client.post("/api/v2/rules", json=oob_pin)
+        assert hard_resp.status_code == 422, hard_resp.text
+        assert hard_resp.json()["code"] == "PIN_OUT_OF_RANGE"
+        soft_resp = client.post(
+            "/api/v2/rules", json={**oob_pin, "id": "r_pin_oob_soft", "hard": False}
+        )
+        assert soft_resp.status_code == 422, soft_resp.text
+        assert soft_resp.json()["code"] == "PIN_OUT_OF_RANGE"
+
+        dry_run = client.post(
+            "/api/v2/schedule/dry-run",
+            json={"candidate_mutations": [{
+                "op": "upsert_rule",
+                "payload": oob_pin,
+                "summary": "沙箱越界 pin",
+            }]},
+        )
+        assert dry_run.status_code == 422, dry_run.text
+        assert dry_run.json()["code"] == "PIN_OUT_OF_RANGE"
+
+        expand = client.put("/api/v2/settings", json={"days_per_week": 7})
+        assert expand.status_code == 200, expand.text
+        created = client.post(
+            "/api/v2/rules", json={**oob_pin, "id": "r_pin_day7"}
+        )
+        assert created.status_code == 201, created.text
+        shrink = client.put("/api/v2/settings", json={"days_per_week": 5})
+        assert shrink.status_code == 409, shrink.text
+        assert shrink.json()["code"] == "SETTINGS_CONFLICT_WITH_PIN"
+        assert "r_pin_day7" in shrink.json()["details"]["rule_ids"]
+        assert client.get("/api/v2/settings").json()["days_per_week"] == 7
+
+
+def test_diagnose_distinguishes_feasible_infeasible_and_physical_overload(
+    tmp_path: Path,
+) -> None:
+    with TestClient(
+        create_app(tmp_path / "diag_api.db", llm_transport=ScriptedLLMTransport([]))
+    ) as client:
+        _seed_api_minimal(client)
+        feasible = client.post("/api/v2/schedule/diagnose", json={})
+        assert feasible.status_code == 200, feasible.text
+        body = feasible.json()
+        assert body["feasible"] is True
+        assert body["status"] == "feasible"
+        assert body["reason"] is None
+        assert body["stats"]["status"] in ("OPTIMAL", "FEASIBLE")
+        assert body["conflict_rule_ids"] == []
+
+        # 物理容量/课时自身超载（50 > 5×8=40），无任何硬规则冲突
+        _post_json(
+            client,
+            "/api/v2/events",
+            {
+                "id": "ev_overloaded",
+                "course_id": "co1",
+                "class_ids": ["cl1"],
+                "teacher_ids": ["t1"],
+                "weekly_count": 50,
+            },
+        )
+        overloaded = client.post("/api/v2/schedule/diagnose", json={})
+        assert overloaded.status_code == 200, overloaded.text
+        over_body = overloaded.json()
+        assert over_body["feasible"] is False
+        assert over_body["status"] == "infeasible"
+        assert over_body["reason"] == "physical_overload"
+        assert over_body["stats"]["status"] == "INFEASIBLE"
+        assert over_body["conflict_rule_ids"] == []
+        assert "物理容量" in over_body["message"]
+
+
+def test_diagnose_rule_conflict_and_unknown_timeout(tmp_path: Path, monkeypatch) -> None:
+    with TestClient(
+        create_app(tmp_path / "diag_rule.db", llm_transport=ScriptedLLMTransport([]))
+    ) as client:
+        _seed_api_minimal(client)
+        _post_json(
+            client,
+            "/api/v2/rules",
+            {
+                "id": "r_diag_pin",
+                "kind": "pin",
+                "selector": {"event_ids": ["ev1"]},
+                "day": 1,
+                "period": 1,
+                "hard": True,
+                "source": "manual",
+                "note": "钉在周一第1节",
+            },
+        )
+        _post_json(
+            client,
+            "/api/v2/rules",
+            {
+                "id": "r_diag_unavail",
+                "kind": "availability",
+                "selector": {"teacher_ids": ["t1"]},
+                "slots": {"days": [1], "periods": [1]},
+                "hard": True,
+                "source": "manual",
+                "note": "张老师周一第1节禁排",
+            },
+        )
+        conflict = client.post("/api/v2/schedule/diagnose", json={})
+        assert conflict.status_code == 200, conflict.text
+        cbody = conflict.json()
+        assert cbody["feasible"] is False
+        assert cbody["status"] == "infeasible"
+        assert cbody["reason"] == "rule_conflict"
+        assert {"r_diag_pin", "r_diag_unavail"} <= set(cbody["conflict_rule_ids"])
+
+        services = client.app.state.services
+        monkeypatch.setattr(
+            services.solver,
+            "diagnose_conflicts",
+            lambda *args, **kwargs: (
+                [],
+                SolveStats(status="UNKNOWN", wall_time_sec=0.01),
+            ),
+        )
+        unknown = client.post("/api/v2/schedule/diagnose", json={})
+        assert unknown.status_code == 200, unknown.text
+        ubody = unknown.json()
+        assert ubody["feasible"] is False
+        assert ubody["status"] == "unknown"
+        assert ubody["reason"] == "solver_unknown"
+        assert ubody["stats"]["status"] == "UNKNOWN"

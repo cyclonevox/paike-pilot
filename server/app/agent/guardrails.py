@@ -8,8 +8,7 @@
 """
 from __future__ import annotations
 
-import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from ..domain import (
@@ -19,7 +18,9 @@ from ..domain import (
     Rule,
     RuleId,
     RunId,
+    dump_rule,
     parse_rule,
+    unwrap_mutation_payload,
 )
 
 GUARDRAIL_FUZZY_HARD_RULE = "GUARDRAIL_FUZZY_HARD_RULE"
@@ -69,52 +70,111 @@ def has_explicit_hard_signal(user_message: str) -> bool:
     return any(signal in text for signal in EXPLICIT_HARD_SIGNALS)
 
 
-def _unwrap_payload(payload: dict[str, Any], key: str) -> dict[str, Any]:
-    nested = payload.get(key)
+def _rule_source(payload: Mapping[str, Any]) -> dict[str, Any] | str:
+    """Extract a rule payload from bare fields, {"rule": ...} wrapper or rule_json."""
+    if isinstance(payload.get("rule_json"), str):
+        return str(payload["rule_json"])
+    unwrapped = unwrap_mutation_payload("upsert_rule", dict(payload))
+    nested = unwrapped.get("rule")
     if isinstance(nested, dict):
         return nested
-    return payload
+    return unwrapped
 
 
 def iter_rule_payloads(mutation: Mutation) -> list[dict[str, Any]]:
     """从 mutation 中提取规则载荷（兼容直接字段与嵌套 rule / rule_json）。"""
-    payload = dict(mutation.payload or {})
-    if mutation.op == "upsert_rule":
-        if isinstance(payload.get("rule"), dict):
-            return [payload["rule"]]
-        if isinstance(payload.get("rule_json"), str):
-            try:
-                parsed = json.loads(payload["rule_json"])
-            except json.JSONDecodeError:
-                return []
-            return [parsed] if isinstance(parsed, dict) else []
-        return [payload]
+    if mutation.op != "upsert_rule":
+        return []
+    source = _rule_source(dict(mutation.payload or {}))
+    if isinstance(source, dict):
+        return [source]
     return []
 
 
+def _context_signal_state(texts: Sequence[str]) -> str:
+    """Return last decisive signal: "fuzzy", "explicit" or "none"."""
+    state = "none"
+    for text in texts:
+        if has_explicit_hard_signal(text):
+            state = "explicit"
+        elif has_fuzzy_preference_signal(text):
+            state = "fuzzy"
+    return state
+
+
 def fuzzy_preference_guardrail(
-    user_message: str,
+    user_message: str | Sequence[str],
     mutations: Sequence[Mutation],
+    *,
+    summary: str = "",
+    existing_rules: Sequence[Rule] = (),
 ) -> DomainError | None:
-    """模糊口语 + 无明确强制词时，拦截把规则写成 hard=True 的提案。"""
-    if not has_fuzzy_preference_signal(user_message) or has_explicit_hard_signal(user_message):
-        return None
+    """模糊偏好上下文存在且无后续明确强制词覆盖时，拦截 hard=True 规则提案。
+
+    - 解析规则使用 parse_rule，覆盖省略 hard 默认 True、hard=1、hard="true" 等全部写法；
+    - 上下文包含历史用户消息、当前消息、提案 summary 与 rule.note，按时间顺序判定
+      「明确强制词覆盖」；
+    - 直接调用 ToolExecutor 时即使缺少用户消息，也会审计 summary 与 rule.note。
+    """
+    user_texts = (
+        [user_message] if isinstance(user_message, str) else [
+            str(item) for item in user_message if str(item).strip()
+        ]
+    )
+    user_texts = [text for text in user_texts if text.strip()]
+    existing_by_id = {rule.id: rule for rule in existing_rules}
     hard_rule_ids: list[str] = []
+    notes: list[str] = []
+
     for mutation in mutations:
-        if mutation.op not in ("upsert_rule", "toggle_rule"):
-            continue
-        for payload in iter_rule_payloads(mutation):
-            if payload.get("hard") is True:
-                rule_id = str(payload.get("id") or payload.get("rule_id") or "<unknown>")
-                if rule_id not in hard_rule_ids:
-                    hard_rule_ids.append(rule_id)
+        payload = dict(mutation.payload or {})
+        if mutation.op == "upsert_rule":
+            try:
+                rule = parse_rule(_rule_source(payload))
+            except DomainError:
+                continue
+            if rule.note.strip():
+                notes.append(rule.note)
+            if rule.hard is True and str(rule.id) not in hard_rule_ids:
+                hard_rule_ids.append(str(rule.id))
+        elif mutation.op == "toggle_rule":
+            raw_id = payload.get("rule_id") or payload.get("id")
+            existing = existing_by_id.get(RuleId(str(raw_id))) if raw_id else None
+            if (
+                existing is not None
+                and existing.hard
+                and payload.get("enabled") is True
+                and str(existing.id) not in hard_rule_ids
+            ):
+                hard_rule_ids.append(str(existing.id))
+
+    context_texts = list(user_texts)
+    if summary.strip():
+        context_texts.append(summary)
+    context_texts.extend(notes)
     if not hard_rule_ids:
         return None
+    user_state = _context_signal_state(user_texts)
+    if user_state == "explicit":
+        # 用户后续明确改口强制（必须/绝对/严禁/硬性等）覆盖先前模糊偏好
+        return None
+    if user_state == "none":
+        # 无用户口语线索时（如直接调用 ToolExecutor），审计 summary 与 rule.note
+        fallback_state = _context_signal_state(
+            ([summary] if summary.strip() else []) + notes
+        )
+        if fallback_state != "fuzzy":
+            return None
+    raw_user_text = "\n".join(user_texts) if user_texts else "\n".join(context_texts)
     return DomainError(
         GUARDRAIL_FUZZY_HARD_RULE,
         "检测到模糊偏好的口语请求却提议 hard=True 硬约束；"
         "请改为 hard=False 软约束（并给出 weight），重新沙箱试算后再 propose_changes。",
-        {"rule_ids": hard_rule_ids, "user_message": user_message},
+        {
+            "rule_ids": hard_rule_ids,
+            "user_message": raw_user_text,
+            "context": context_texts,
+        },
     )
 
 
@@ -217,7 +277,7 @@ def audit_proposal_warnings(
                 hard_actions[existing.id] = "停用"
         elif mutation.op == "upsert_rule":
             try:
-                new_rule = parse_rule(_unwrap_payload(payload, "rule"))
+                new_rule = parse_rule(_rule_source(payload))
             except DomainError:
                 continue
             existing = existing_by_id.get(new_rule.id)
@@ -227,6 +287,8 @@ def audit_proposal_warnings(
                 hard_actions[new_rule.id] = "停用"
             elif not new_rule.hard:
                 hard_actions[new_rule.id] = "降级为软约束"
+            elif dump_rule(new_rule) != dump_rule(existing):
+                hard_actions[new_rule.id] = "修改"
     if hard_actions:
         descriptions: list[str] = []
         for rule_id, action in hard_actions.items():

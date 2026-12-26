@@ -109,9 +109,32 @@ def diagnose_schedule(
         state.settings,
         time_limit_sec=req.time_limit_sec,
     )
+    reason: str | None
+    if stats.status in ("OPTIMAL", "FEASIBLE"):
+        status = "feasible"
+        feasible = True
+        reason = None
+        message = "当前条件可行"
+    elif stats.status == "INFEASIBLE":
+        status = "infeasible"
+        feasible = False
+        if conflict_ids:
+            reason = "rule_conflict"
+            message = "存在硬规则冲突"
+        else:
+            reason = "physical_overload"
+            message = "物理容量或课时总量超载，非某条硬规则冲突"
+    else:
+        status = "unknown"
+        feasible = False
+        reason = "solver_unknown"
+        message = "求解器超时或未判定可行性"
     return {
+        "status": status,
+        "feasible": feasible,
+        "reason": reason,
+        "message": message,
         "conflict_rule_ids": conflict_ids,
-        "feasible": not conflict_ids,
         "facts": {"event_count": len(state.events), "rule_count": len(state.rules)},
         "stats": stats.model_dump(mode="json"),
     }

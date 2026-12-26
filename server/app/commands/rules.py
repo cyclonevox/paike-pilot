@@ -7,7 +7,8 @@ from typing import Any
 from ..domain.models import DomainError, RuleId, Settings
 from ..domain.presets import build_default_school_presets
 from ..domain.rules import Rule, dump_rule, dump_rule_json, parse_rule
-from ..infra import fetch_all, fetch_one
+from ..domain.semantics import validate_pin_bounds
+from ..infra import fetch_all, fetch_one, get_settings
 from ..queries.views import rule_from_row
 
 
@@ -19,6 +20,7 @@ def _coerce_rule(rule: Rule | dict[str, Any] | str) -> Rule:
 
 def upsert_rule(conn: sqlite3.Connection, rule: Rule | dict[str, Any] | str) -> Rule:
     parsed = _coerce_rule(rule)
+    validate_pin_bounds(parsed, get_settings(conn))
     conn.execute(
         "INSERT INTO rules(id, kind, spec_json, hard, weight, enabled, source, note) "
         "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
@@ -56,6 +58,8 @@ def delete_rule(conn: sqlite3.Connection, rule_id: RuleId) -> None:
 def toggle_rule(conn: sqlite3.Connection, rule_id: RuleId, *, enabled: bool) -> Rule:
     rule = get_rule(conn, rule_id)
     updated = rule.model_copy(update={"enabled": bool(enabled)})
+    if updated.enabled:
+        validate_pin_bounds(updated, get_settings(conn))
     conn.execute(
         "UPDATE rules SET enabled = ?, spec_json = ? WHERE id = ?",
         (1 if updated.enabled else 0, dump_rule_json(updated), rule_id),

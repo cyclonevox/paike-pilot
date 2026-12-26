@@ -21,7 +21,7 @@ LLM 永远不直接生成 timetable 或直接写库；写操作只有 `approve` 
 - **模糊偏好强制软约束**：当用户输入含「尽量/少排点/不要太累/错开/优先/最好/别太多」等模糊信号
   且无「必须/绝对/严禁/一定要/死活/硬性」等明确强制词时，代码层直接拦截任何 `hard=True` 规则提案，
   返回 `GUARDRAIL_FUZZY_HARD_RULE` 结构化反馈并允许模型自纠重试；耗尽步数也绝不放行非法提案。
-  Prompt 仅保留高信噪比红线（受 ≤45 行/1500 字符硬预算约束），不重复工具 schema。
+  Prompt 仅保留高信噪比红线（受 ≤50 行/1600 字符硬预算约束），不重复工具 schema。
 - **硬规则保护**：`audit_proposal_warnings` 检测 proposals 对既有 `hard=True` 规则的删除/停用/降级，
   注入醒目 warnings；Tier C C2 验证冲突如实暴露、不静默删旧规则。
 - **裸奔提案兜底**：`propose_changes` 未携带同指纹沙箱结果时，运行时强制补跑 `dry_run_solve`。

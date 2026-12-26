@@ -18,18 +18,19 @@
 | 层 | 职责 | 落地 |
 |---|---|---|
 | Layer 1（最宽） | 代码库架构 & 非法状态不可表示 | `domain` 语义 ID 品牌类型；`AgentSessionRecord`/`SolveResult`/`VerifyReport` 状态机不变量；`agent/guardrails.py` 确定性防偏护栏 |
-| Layer 2（次宽） | 静态分析 & 确定性机器门禁 | `mypy` + `ruff` + `scripts/arch_lint.py` 8 条架构铁律 + 独立校验 + 三档 Eval |
-| Layer 3（窄） | 极薄自然语言 Prompt & 宪法 | `SYSTEM_PROMPT` ≤50 行/1600 字符（工程内控 ≤45/1500）、`AGENTS.md` ≤80 行（内控 ≤75） |
+| Layer 2（次宽） | 静态分析 & 确定性机器门禁 | `mypy` + `ruff` + `scripts/arch_lint.py` 9 条门禁（含旧 v1 残留禁令）+ 独立校验 + 三档 Eval |
+| Layer 3（窄） | 极薄自然语言 Prompt & 宪法 | `SYSTEM_PROMPT` ≤50 行且 ≤1600 字符、`AGENTS.md` ≤80 行 |
 | Layer 4（最窄） | 人工审批 | 只看业务 Diff、结构化 warnings 与冲突核 |
 
 **Encode Lessons in Structure**：同一问题提醒第二次，禁止再加文字规则；必须下沉为
 `scripts/arch_lint.py` / `mypy` / 强类型不变量 / `guardrails.py` / 单测。
 
-架构铁律（`scripts/arch_lint.py` 静态强制，违规即 `make lint`/CI 失败）：
+架构铁律（`scripts/arch_lint.py` 9 条门禁静态强制，违规即 `make lint`/CI 失败）：
 1. `app.domain` 零框架/IO/求解器依赖；2. `app.verifier` 禁 `app.solver`/`ortools`；
 3. `app.solver` 纯求解核隔离；4. `app.commands/queries` 协议隔离，不耦合 solver/verifier 实现；
 5. `app.agent` 只经端口访问，禁 `app.infra`/`sqlite3`/`fastapi`/`app.solver`/`app.verifier`；
-6. `app.api` 薄路由壳，禁 `sqlite3`/`ortools`；7. Layer-3 篇幅预算；8. Tier-1 规则枚举在 solver/verifier 成对完备。
+6. `app.api` 薄路由壳，禁 `sqlite3`/`ortools`；7. Layer-3 篇幅预算；8. Tier-1 规则枚举在 solver/verifier 成对完备；
+9. 禁止导入已清退旧 v1 模块（`app.scheduler`/`app.constraint_ir`/`app.v2_proto`/`harness`）。
 
 ## 2. 分层结构
 

@@ -1298,7 +1298,9 @@ def test_verifier_failure_blocks_proposal_and_returns_violations_to_model():
     ports.seed_basic()
     verifier = StubVerifier()
     verifier.violation_fn = _bad_hard_rule_violation
-    bad_mutation = upsert_rule_mutation("r_bad_hard", hard=True, weight=100)
+    bad_mutation = upsert_rule_mutation(
+        "r_bad_hard", hard=True, weight=100, note="数学不得排在周五最后两节"
+    )
     good_mutation = upsert_rule_mutation("r_good_soft", hard=False, weight=4)
     script = [
         {
@@ -1355,7 +1357,9 @@ def test_verifier_failure_without_retry_returns_idle():
     ports.seed_basic()
     verifier = StubVerifier()
     verifier.violation_fn = _bad_hard_rule_violation
-    bad_mutation = upsert_rule_mutation("r_bad_hard", hard=True, weight=100)
+    bad_mutation = upsert_rule_mutation(
+        "r_bad_hard", hard=True, weight=100, note="数学不得排在周五最后两节"
+    )
     script = [
         {
             "tool": "propose_changes",

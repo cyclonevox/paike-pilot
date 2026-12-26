@@ -29,11 +29,11 @@
 - **Layer 1 确定性防偏护栏**：`app/agent/guardrails.py` 统一收口
   模糊偏好硬写拦截（`GUARDRAIL_FUZZY_HARD_RULE` + 自纠重试，步数耗尽绝不放行）、
   裸奔提案强制沙箱试算、独立校验硬阻断、硬规则改动/高扰动/缺排结构化告警。
-- **Layer 2 架构边界（`scripts/arch_lint.py` 8 条铁律 + `--self-test`）**：
+- **Layer 2 架构边界（`scripts/arch_lint.py` 9 条门禁 + `--self-test`）**：
   domain 零框架/IO；verifier 独立；solver 纯核；commands/queries 协议隔离；
-  agent 只走端口；api 薄路由壳；Layer-3 篇幅预算；Tier-1 规则在 solver/verifier 成对完备。
-- **Layer 3 篇幅预算**：`SYSTEM_PROMPT` ≤45 行且 ≤1500 字符（arch_lint 硬门禁 ≤50/1600）；
-  `AGENTS.md` ≤75 行（arch_lint 硬门禁 ≤80）。
+  agent 只走端口；api 薄路由壳；Layer-3 篇幅预算；Tier-1 规则在 solver/verifier 成对完备；
+  禁止导入旧 v1 残留模块（`app.scheduler`/`app.constraint_ir`/`app.v2_proto`/`harness`）。
+- **Layer 3 篇幅预算（arch_lint 硬门禁）**：`SYSTEM_PROMPT` ≤50 行且 ≤1600 字符；`AGENTS.md` ≤80 行。
 - **Encode Lessons in Structure**：同一问题提醒第二次必须下沉代码/类型/门禁/单测，禁止堆文字规则。
 
 ## 2. 独立校验红线（INV）

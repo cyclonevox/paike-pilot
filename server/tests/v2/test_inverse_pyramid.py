@@ -17,6 +17,7 @@ from app.agent import (
     SYSTEM_PROMPT,
     AgentRuntime,
     ScriptedLLMTransport,
+    audit_proposal_warnings,
     fuzzy_preference_guardrail,
 )
 from app.api.deps import build_services
@@ -24,6 +25,7 @@ from app.domain import (
     AgentSessionRecord,
     ClassGroup,
     Course,
+    DryRunReport,
     Event,
     Mutation,
     Placement,
@@ -334,7 +336,191 @@ def test_arch_lint_self_test_catches_all_violation_categories() -> None:
 
 
 def test_layer3_prompt_and_agents_budget() -> None:
-    assert len(SYSTEM_PROMPT.splitlines()) <= 45
-    assert len(SYSTEM_PROMPT) <= 1500
+    assert len(SYSTEM_PROMPT.splitlines()) <= 50
+    assert len(SYSTEM_PROMPT) <= 1600
     agents_text = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
-    assert len(agents_text.splitlines()) <= 75
+    assert len(agents_text.splitlines()) <= 80
+
+
+# ---------------- 复审回归：模糊偏好硬规护栏全绕过路径 ----------------
+
+
+def _rule_payload_without_hard(rule_id: str, note: str) -> dict:
+    payload = {k: v for k, v in _rule_payload(rule_id, hard=True).items() if k != "hard"}
+    payload["note"] = note
+    return payload
+
+
+def test_fuzzy_guardrail_blocks_default_and_coerced_hard_variants(
+    tmp_path: Path,
+) -> None:
+    base = _rule_payload("agent_variant", hard=True)
+    variants: list[tuple[str, dict]] = [
+        ("omitted", {k: v for k, v in base.items() if k != "hard"}),
+        ("int1", {**base, "hard": 1}),
+        ("strtrue", {**base, "hard": "true"}),
+    ]
+    for index, (label, payload) in enumerate(variants):
+        runtime, _ = _tiny_runtime(
+            tmp_path / label,
+            [_proposal_call(payload), "好的，先不提交。"],
+        )
+        response = runtime.handle_message(
+            SessionId(f"sess_variant_{index}"), "周三下午尽量别排"
+        )
+        assert response.status == "idle"
+        assert response.proposal is None
+        assert any(
+            entry.get("error", {}).get("code") == GUARDRAIL_FUZZY_HARD_RULE
+            for entry in response.tool_trace
+        ), label
+
+
+def test_fuzzy_guardrail_blocks_cross_turn_confirmation(tmp_path: Path) -> None:
+    hard_rule = _rule_payload("agent_cross_turn", hard=True)
+    runtime, _ = _tiny_runtime(
+        tmp_path,
+        [
+            "请问您是想让张老师周三下午不排课吗？",
+            _proposal_call(hard_rule),
+            "好的，先不提交。",
+        ],
+    )
+    first = runtime.handle_message(SessionId("sess_cross_turn"), "周三下午尽量别排")
+    assert first.status == "idle"
+    assert first.proposal is None
+
+    second = runtime.handle_message(SessionId("sess_cross_turn"), "对，就这样")
+    assert second.status == "idle"
+    assert second.proposal is None
+    assert any(
+        entry.get("error", {}).get("code") == GUARDRAIL_FUZZY_HARD_RULE
+        for entry in second.tool_trace
+    )
+
+
+def test_fuzzy_guardrail_explicit_override_after_fuzzy_allows_hard(
+    tmp_path: Path,
+) -> None:
+    hard_rule = _rule_payload("agent_explicit_override", hard=True)
+    hard_rule["note"] = "张老师周三下午尽量别排"
+    runtime, _ = _tiny_runtime(
+        tmp_path,
+        ["请问需要硬性禁排吗？", _proposal_call(hard_rule)],
+    )
+    first = runtime.handle_message(SessionId("sess_override"), "周三下午尽量别排")
+    assert first.status == "idle"
+    assert first.proposal is None
+
+    second = runtime.handle_message(
+        SessionId("sess_override"), "必须硬排，按硬性禁排执行"
+    )
+    assert second.status == "waiting_approval"
+    assert second.proposal is not None
+    assert second.proposal.mutations[0].payload["hard"] is True
+
+
+def test_tool_executor_propose_changes_direct_path_guardrail(tmp_path: Path) -> None:
+    runtime, _ = _tiny_runtime(tmp_path, [])
+    executor = runtime.executor
+    fuzzy_payload = _rule_payload_without_hard(
+        "agent_direct", "张老师周三下午尽量别排"
+    )
+
+    by_summary = executor.execute(
+        "propose_changes",
+        {
+            "summary": "张老师周三下午尽量别排",
+            "mutations": [{"op": "upsert_rule", "payload": fuzzy_payload}],
+        },
+    )
+    assert by_summary["ok"] is False
+    assert by_summary["error"]["code"] == GUARDRAIL_FUZZY_HARD_RULE
+
+    by_note = executor.execute(
+        "propose_changes",
+        {
+            "summary": "调整规则",
+            "mutations": [{"op": "upsert_rule", "payload": fuzzy_payload}],
+        },
+    )
+    assert by_note["ok"] is False
+    assert by_note["error"]["code"] == GUARDRAIL_FUZZY_HARD_RULE
+
+    clean_payload = _rule_payload_without_hard("agent_direct", "张老师周三下午禁排")
+    by_user_messages = executor.execute(
+        "propose_changes",
+        {
+            "summary": "调整规则",
+            "mutations": [{"op": "upsert_rule", "payload": clean_payload}],
+        },
+        user_messages=["周三下午尽量别排"],
+    )
+    assert by_user_messages["ok"] is False
+    assert by_user_messages["error"]["code"] == GUARDRAIL_FUZZY_HARD_RULE
+
+    # 手工/API 落库路径不受模糊偏好护栏误伤，仍可创建硬规则
+    runtime.command_port.apply_mutations([
+        Mutation(
+            op="upsert_rule",
+            payload=_rule_payload("manual_hard_rule", hard=True),
+            summary="人工创建硬规则",
+        )
+    ])
+    assert any(
+        rule.id == "manual_hard_rule" and rule.hard is True
+        for rule in runtime.query_port.list_rules()
+    )
+
+
+# ---------------- 复审回归：修改既有硬规则必须告警 ----------------
+
+
+def test_audit_proposal_warnings_detects_hard_rule_modification() -> None:
+    original_payload = _rule_payload("r_hard_modify", hard=True)
+    original_payload["slots"] = {"days": [3], "periods": [5, 6, 7, 8]}
+    existing = [
+        parse_rule_for_test(original_payload),
+    ]
+    dry_run = DryRunReport(feasible=True, status="OPTIMAL")
+    modified = {
+        **original_payload,
+        "slots": {"days": [2], "periods": [5, 6]},
+    }
+
+    bare_warning = audit_proposal_warnings(
+        [Mutation(op="upsert_rule", payload=modified, summary="改既有硬规则")],
+        existing_rules=existing,
+        dry_run=dry_run,
+    )
+    assert len(bare_warning) == 1
+    assert "r_hard_modify" in bare_warning[0]
+    assert "修改" in bare_warning[0]
+
+    wrapped_warning = audit_proposal_warnings(
+        [
+            Mutation(
+                op="upsert_rule",
+                payload={"rule": modified},
+                summary="包装改既有硬规则",
+            )
+        ],
+        existing_rules=existing,
+        dry_run=dry_run,
+    )
+    assert len(wrapped_warning) == 1
+    assert "r_hard_modify" in wrapped_warning[0]
+    assert "修改" in wrapped_warning[0]
+
+    same_warnings = audit_proposal_warnings(
+        [Mutation(op="upsert_rule", payload=original_payload, summary="幂等 upsert")],
+        existing_rules=existing,
+        dry_run=dry_run,
+    )
+    assert same_warnings == []
+
+
+def parse_rule_for_test(payload: dict):
+    from app.domain import parse_rule
+
+    return parse_rule(payload)

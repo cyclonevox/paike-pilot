@@ -38,6 +38,31 @@ from .tools import (
 
 _MessageList = list[dict[str, Any]]
 _ToolCallTuple = tuple[str, str, dict[str, Any]]
+_APPROVAL_MARKER_PREFIX = "【提案已批准】"
+_REJECTION_NOTE_PREFIX = "【已拒绝提案】"
+
+
+def _conversation_user_messages(
+    messages: _MessageList, current_user_message: str
+) -> list[str]:
+    """Collect pending-conversation user messages since last approval/rejection/start."""
+    collected: list[str] = []
+    for message in messages:
+        role = message.get("role")
+        content = str(message.get("content") or "")
+        if role == "user":
+            if content.startswith(_REJECTION_NOTE_PREFIX):
+                collected = []
+                continue
+            if content.startswith(_APPROVAL_MARKER_PREFIX):
+                collected = []
+                continue
+            collected.append(content)
+        elif role == "assistant" and content.startswith(_APPROVAL_MARKER_PREFIX):
+            collected = []
+    if current_user_message.strip():
+        collected.append(current_user_message)
+    return collected
 
 
 def _schedule_failure_summary(applied_count: int, error: dict[str, Any]) -> str:
@@ -339,7 +364,14 @@ class AgentRuntime:
                 )
         else:
             summary = f"已应用 {applied_count} 项变更（未自动重排）。"
-        self._persist(session, status="idle", pending_proposal=None)
+        history = [dict(message) for message in session.messages]
+        history.append({
+            "role": "assistant",
+            "content": f"{_APPROVAL_MARKER_PREFIX}{proposal.proposal_id}：{proposal.summary}",
+        })
+        self._persist(
+            session, status="idle", pending_proposal=None, messages=history
+        )
         return ApprovalResult(
             session_id=session_id,
             approved=True,
@@ -470,7 +502,12 @@ class AgentRuntime:
             })
             return None
 
-        guard_error = fuzzy_preference_guardrail(user_message, request.mutations)
+        guard_error = fuzzy_preference_guardrail(
+            _conversation_user_messages(session.messages, user_message),
+            request.mutations,
+            summary=request.summary,
+            existing_rules=list(self.query_port.list_rules()),
+        )
         if guard_error is not None:
             guard_outcome = {"ok": False, "error": guard_error.to_dict()}
             history.append(self._tool_message(call_id, name, guard_outcome))

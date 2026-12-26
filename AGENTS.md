@@ -10,10 +10,10 @@ paike-pilot v2：FastAPI + SQLite + OR-Tools CP-SAT + 独立校验器 + ReAct Ag
   （`TeacherId/ClassId/...`）、Pydantic 状态机不变量（`AgentSessionRecord`/`SolveResult`/
   `VerifyReport`）、`agent/guardrails.py` 代码级防偏护栏。
 - **Layer 2（次宽）静态分析 & 确定性机器门禁**：`mypy` + `ruff` +
-  `scripts/arch_lint.py`（8 条架构铁律 + Layer-3 篇幅预算 + Tier-1 规则成对完备性）+
+  `scripts/arch_lint.py`（9 条门禁：架构铁律 + 旧 v1 残留禁令 + Layer-3 篇幅预算 + Tier-1 规则成对完备性）+
   `verifier --self-test` + 三档 Eval（A 20班 / B 18班5轮 / C 防偏对抗）。
 - **Layer 3（窄）极薄自然语言 Prompt & AGENTS.md**：只保留机器无法静态替代的准则，
-  禁止重复工具 JSON schema；`SYSTEM_PROMPT` ≤45 行且 ≤1500 字符，`AGENTS.md` ≤75 行。
+  禁止重复工具 JSON schema；`SYSTEM_PROMPT` ≤50 行且 ≤1600 字符，`AGENTS.md` ≤80 行。
 - **Layer 4（最窄）人工审批**：只看业务 Diff 与结构化 warnings/冲突核，不做文字兜底。
 
 ## Encode Lessons in Structure

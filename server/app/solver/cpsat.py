@@ -284,7 +284,9 @@ def _compile_rule(
     if isinstance(rule, AvailabilityRule):
         _add_availability(model, rule, events, occ, settings, objective_terms, enforce_lit)
     elif isinstance(rule, PinRule):
-        _add_pin(model, rule, events, occ, objective_terms, enforce_lit)
+        _add_pin(
+            model, rule, events, occ, settings, objective_terms, enforce_lit
+        )
     elif isinstance(rule, CardinalityRule):
         _add_cardinality(model, rule, events, occ, settings, objective_terms, enforce_lit)
     elif isinstance(rule, ResourceCapacityRule):
@@ -327,11 +329,25 @@ def _add_pin(
     rule: PinRule,
     events: list[Event],
     occ: dict[tuple[str, int, int], cp_model.IntVar],
+    settings: Settings,
     objective_terms: list[cp_model.LinearExpr],
     enforce_lit: cp_model.IntVar | None,
 ) -> None:
     matched = [ev for ev in events if rule.selector.matches(ev)]
     if not matched:
+        return
+    in_bounds = (
+        1 <= rule.day <= settings.days_per_week
+        and 1 <= rule.period <= settings.periods_per_day
+    )
+    if not in_bounds:
+        # 底层防御：越界 pin 严禁裸索引 occ，硬规则恒假并入假设核，软规则计入必违例惩罚。
+        if rule.hard:
+            falsified = model.AddBoolOr([])
+            if enforce_lit is not None:
+                falsified.OnlyEnforceIf(enforce_lit)
+            return
+        objective_terms.append(model.NewConstant(rule.weight * len(matched)))
         return
     if rule.hard:
         for ev in matched:

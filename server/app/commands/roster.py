@@ -20,7 +20,16 @@ from ..domain.models import (
     TeacherId,
 )
 from ..domain.ports import AgentSessionRecord
+from ..domain.semantics import (
+    ensure_unique_class_name,
+    ensure_unique_course,
+    ensure_unique_pool_name,
+    entity_not_found,
+    require_event_references,
+    validate_settings_pin_conflicts,
+)
 from ..infra import fetch_all, fetch_one, set_settings, wipe_all
+from ..queries.views import rule_from_row
 
 
 def _constraint_error(exc: sqlite3.IntegrityError) -> DomainError:
@@ -32,7 +41,7 @@ def _require_rows(
 ) -> None:
     for rid in ids:
         if fetch_one(conn, f"SELECT 1 AS ok FROM {table} WHERE id = ?", (rid,)) is None:
-            raise DomainError(code, f"{label}不存在：{rid}", {"id": rid, "table": table})
+            raise entity_not_found(code, label, str(rid), table)
 
 
 def _ensure_exists(
@@ -49,7 +58,10 @@ def _dangling_event_cleanup(conn: sqlite3.Connection) -> None:
 
 
 def update_settings(conn: sqlite3.Connection, settings: Settings) -> Settings:
-    return set_settings(conn, Settings.model_validate(settings))
+    validated = Settings.model_validate(settings)
+    existing_rules = [rule_from_row(row) for row in fetch_all(conn, "SELECT * FROM rules")]
+    validate_settings_pin_conflicts(validated, existing_rules)
+    return set_settings(conn, validated)
 
 
 def upsert_teacher(conn: sqlite3.Connection, teacher: Teacher) -> Teacher:
@@ -75,6 +87,11 @@ def delete_teacher(conn: sqlite3.Connection, teacher_id: TeacherId) -> None:
 
 def upsert_class(conn: sqlite3.Connection, cls: ClassGroup) -> ClassGroup:
     c = ClassGroup.model_validate(cls)
+    existing_classes = [
+        ClassGroup(id=r["id"], name=r["name"], grade=r["grade"], note=r["note"])
+        for r in fetch_all(conn, "SELECT id, name, grade, note FROM classes")
+    ]
+    ensure_unique_class_name(existing_classes, c)
     try:
         conn.execute(
             "INSERT INTO classes(id, name, grade, note) VALUES (?, ?, ?, ?) "
@@ -97,6 +114,11 @@ def delete_class(conn: sqlite3.Connection, class_id: ClassId) -> None:
 
 def upsert_course(conn: sqlite3.Connection, course: Course) -> Course:
     c = Course.model_validate(course)
+    existing_courses = [
+        Course(id=r["id"], name=r["name"], grade=r["grade"], note=r["note"])
+        for r in fetch_all(conn, "SELECT id, name, grade, note FROM courses")
+    ]
+    ensure_unique_course(existing_courses, c)
     try:
         conn.execute(
             "INSERT INTO courses(id, name, grade, note) VALUES (?, ?, ?, ?) "
@@ -118,6 +140,11 @@ def delete_course(conn: sqlite3.Connection, course_id: CourseId) -> None:
 
 def upsert_resource_pool(conn: sqlite3.Connection, pool: ResourcePool) -> ResourcePool:
     p = ResourcePool.model_validate(pool)
+    existing_pools = [
+        ResourcePool(id=r["id"], name=r["name"], capacity=r["capacity"], note=r["note"])
+        for r in fetch_all(conn, "SELECT id, name, capacity, note FROM resource_pools")
+    ]
+    ensure_unique_pool_name(existing_pools, p)
     try:
         conn.execute(
             "INSERT INTO resource_pools(id, name, capacity, note) VALUES (?, ?, ?, ?) "
@@ -190,12 +217,12 @@ def _load_event(conn: sqlite3.Connection, event_id: str) -> Event:
 
 def upsert_event(conn: sqlite3.Connection, event: Event) -> Event:
     ev = Event.model_validate(event)
-    _require_rows(conn, "courses", (ev.course_id,), "COURSE_NOT_FOUND", "课程")
-    _require_rows(conn, "classes", ev.class_ids, "CLASS_NOT_FOUND", "班级")
-    _require_rows(conn, "teachers", ev.teacher_ids, "TEACHER_NOT_FOUND", "教师")
-    _require_rows(
-        conn, "resource_pools", tuple(ev.resource_demands),
-        "RESOURCE_POOL_NOT_FOUND", "资源池",
+    require_event_references(
+        ev,
+        course_ids=(r["id"] for r in fetch_all(conn, "SELECT id FROM courses")),
+        class_ids=(r["id"] for r in fetch_all(conn, "SELECT id FROM classes")),
+        teacher_ids=(r["id"] for r in fetch_all(conn, "SELECT id FROM teachers")),
+        pool_ids=(r["id"] for r in fetch_all(conn, "SELECT id FROM resource_pools")),
     )
     try:
         conn.execute(

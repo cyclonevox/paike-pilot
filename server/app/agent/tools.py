@@ -19,14 +19,17 @@ from ..domain import (
     ClassId,
     CommandPort,
     Course,
+    CourseId,
     DomainError,
     DryRunReport,
     Event,
+    EventId,
     Mutation,
     MutationOp,
     Placement,
     QueryPort,
     ResourcePool,
+    ResourcePoolId,
     Rule,
     RuleId,
     RuleSource,
@@ -45,6 +48,20 @@ from ..domain import (
     parse_rule,
     unwrap_mutation_payload,
 )
+from ..domain.semantics import (
+    cascade_delete_course,
+    cascade_remove_class,
+    cascade_remove_pool_demand,
+    cascade_remove_teacher,
+    ensure_unique_class_name,
+    ensure_unique_course,
+    ensure_unique_pool_name,
+    entity_not_found,
+    require_event_references,
+    validate_pin_bounds,
+    validate_settings_pin_conflicts,
+)
+from .guardrails import fuzzy_preference_guardrail
 
 MUTATION_OPS: tuple[str, ...] = tuple(get_args(MutationOp))
 _ROSTER_ENTITIES = ("teachers", "classes", "courses", "resource_pools", "events")
@@ -326,16 +343,16 @@ def _extract_id(payload: dict[str, Any], key: str) -> str:
     return value
 
 
-def _delete_from_map(
-    entity_map: dict[Any, Any],
-    payload: dict[str, Any],
-    id_key: str,
-    label: str,
-) -> None:
-    entity_id = _extract_id(payload, id_key)
-    if entity_id not in entity_map:
-        raise DomainError("ENTITY_NOT_FOUND", f"{label} {entity_id} 不存在")
-    del entity_map[entity_id]
+_PASSTHROUGH_MUTATION_ERROR_CODES: frozenset[str] = frozenset({
+    "COURSE_NOT_FOUND",
+    "CLASS_NOT_FOUND",
+    "TEACHER_NOT_FOUND",
+    "RESOURCE_POOL_NOT_FOUND",
+    "EVENT_NOT_FOUND",
+    "CONSTRAINT_VIOLATION",
+    "PIN_OUT_OF_RANGE",
+    "SETTINGS_CONFLICT_WITH_PIN",
+})
 
 
 def apply_mutations_to_snapshot(
@@ -364,37 +381,88 @@ def apply_mutations_to_snapshot(
         try:
             if op == "update_settings":
                 raw_settings = unwrap_mutation_payload(op, payload)
-                current_settings = Settings.model_validate({
+                new_settings = Settings.model_validate({
                     **current_settings.model_dump(),
                     **raw_settings,
                 })
+                validate_settings_pin_conflicts(new_settings, rule_map.values())
+                current_settings = new_settings
             elif op == "upsert_teacher":
                 teacher = Teacher.model_validate(unwrap_mutation_payload(op, payload))
                 teacher_map[teacher.id] = teacher
             elif op == "delete_teacher":
-                _delete_from_map(teacher_map, payload, "teacher_id", "老师")
+                teacher_id = TeacherId(_extract_id(payload, "teacher_id"))
+                if teacher_id not in teacher_map:
+                    raise entity_not_found(
+                        "TEACHER_NOT_FOUND", "教师", teacher_id, "teachers"
+                    )
+                del teacher_map[teacher_id]
+                cascade_remove_teacher(event_map, teacher_id)
             elif op == "upsert_class":
                 class_group = ClassGroup.model_validate(unwrap_mutation_payload(op, payload))
+                ensure_unique_class_name(list(class_map.values()), class_group)
                 class_map[class_group.id] = class_group
             elif op == "delete_class":
-                _delete_from_map(class_map, payload, "class_id", "班级")
+                class_id = ClassId(_extract_id(payload, "class_id"))
+                if class_id not in class_map:
+                    raise entity_not_found("CLASS_NOT_FOUND", "班级", class_id, "classes")
+                del class_map[class_id]
+                cascade_remove_class(event_map, class_id)
             elif op == "upsert_course":
                 course = Course.model_validate(unwrap_mutation_payload(op, payload))
+                ensure_unique_course(list(course_map.values()), course)
                 course_map[course.id] = course
+                for event_id, event in list(event_map.items()):
+                    if event.course_id == course.id:
+                        event_map[event_id] = event.model_copy(update={
+                            "course_name": f"{course.grade}·{course.name}",
+                            "course_short": course.name,
+                            "grade": course.grade,
+                        })
             elif op == "delete_course":
-                _delete_from_map(course_map, payload, "course_id", "课程")
+                course_id = CourseId(_extract_id(payload, "course_id"))
+                if course_id not in course_map:
+                    raise entity_not_found(
+                        "COURSE_NOT_FOUND", "课程", course_id, "courses"
+                    )
+                del course_map[course_id]
+                cascade_delete_course(event_map, course_id)
             elif op == "upsert_resource_pool":
                 pool = ResourcePool.model_validate(unwrap_mutation_payload(op, payload))
+                ensure_unique_pool_name(list(pool_map.values()), pool)
                 pool_map[pool.id] = pool
             elif op == "delete_resource_pool":
-                _delete_from_map(pool_map, payload, "pool_id", "资源池")
+                pool_id = ResourcePoolId(_extract_id(payload, "pool_id"))
+                if pool_id not in pool_map:
+                    raise entity_not_found(
+                        "RESOURCE_POOL_NOT_FOUND", "资源池", pool_id, "resource_pools"
+                    )
+                del pool_map[pool_id]
+                cascade_remove_pool_demand(event_map, pool_id)
             elif op == "upsert_event":
                 event = Event.model_validate(unwrap_mutation_payload(op, payload))
+                require_event_references(
+                    event,
+                    course_ids=course_map.keys(),
+                    class_ids=class_map.keys(),
+                    teacher_ids=teacher_map.keys(),
+                    pool_ids=pool_map.keys(),
+                )
+                course = course_map[event.course_id]
+                event = event.model_copy(update={
+                    "course_name": f"{course.grade}·{course.name}",
+                    "course_short": course.name,
+                    "grade": course.grade,
+                })
                 event_map[event.id] = event
             elif op == "delete_event":
-                _delete_from_map(event_map, payload, "event_id", "事件")
+                event_id = EventId(_extract_id(payload, "event_id"))
+                if event_id not in event_map:
+                    raise entity_not_found("EVENT_NOT_FOUND", "事件", event_id, "events")
+                del event_map[event_id]
             elif op == "upsert_rule":
                 rule = parse_rule(unwrap_mutation_payload(op, payload))
+                validate_pin_bounds(rule, current_settings)
                 rule_map[rule.id] = rule
             elif op == "toggle_rule":
                 rule_id = RuleId(_extract_id(payload, "rule_id"))
@@ -405,16 +473,22 @@ def apply_mutations_to_snapshot(
                     raise DomainError(
                         "INVALID_MUTATION", "toggle_rule 的 payload.enabled 必须是布尔值"
                     )
-                rule_map[rule_id] = rule_map[rule_id].model_copy(
+                updated_rule = rule_map[rule_id].model_copy(
                     update={"enabled": enabled}
                 )
+                if updated_rule.enabled:
+                    validate_pin_bounds(updated_rule, current_settings)
+                rule_map[rule_id] = updated_rule
             elif op == "delete_rule":
                 rule_id = RuleId(_extract_id(payload, "rule_id"))
                 if rule_id not in rule_map:
                     raise DomainError("RULE_NOT_FOUND", f"规则 {rule_id} 不存在")
                 del rule_map[rule_id]
             elif op == "apply_presets":
+                overwrite = bool(payload.get("overwrite_existing", False))
                 for preset in build_default_school_presets(current_settings):
+                    if preset.id in rule_map and not overwrite:
+                        continue
                     rule_map[preset.id] = preset
             else:
                 raise DomainError("INVALID_MUTATION", f"不支持的 mutation op：{op}")
@@ -423,6 +497,8 @@ def apply_mutations_to_snapshot(
                 exc.code == "INVALID_MUTATION"
                 and exc.details.get("mutation_index") == index
             ):
+                raise
+            if exc.code in _PASSTHROUGH_MUTATION_ERROR_CODES:
                 raise
             details = dict(exc.details)
             details.update({"mutation_index": index, "op": op, "cause_code": exc.code})
@@ -470,12 +546,18 @@ class ToolExecutor:
         return list(self.definitions)
 
     def dispatch(
-        self, name: str, arguments: dict[str, Any] | None = None
+        self,
+        name: str,
+        arguments: dict[str, Any] | None = None,
+        user_messages: Sequence[str] | None = None,
     ) -> dict[str, Any]:
-        return self.execute(name, arguments)
+        return self.execute(name, arguments, user_messages=user_messages)
 
     def execute(
-        self, name: str, arguments: dict[str, Any] | None = None
+        self,
+        name: str,
+        arguments: dict[str, Any] | None = None,
+        user_messages: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         try:
             args = _require_arguments(arguments)
@@ -489,6 +571,23 @@ class ToolExecutor:
                 return self._dry_run_solve(args)
             if name == "propose_changes":
                 request = self.prepare_proposal(args)
+                context: list[str] = [str(m) for m in (user_messages or ()) if str(m).strip()]
+                for key in ("user_message", "user_messages"):
+                    raw = args.get(key)
+                    if isinstance(raw, str) and raw.strip():
+                        context.append(raw)
+                    elif isinstance(raw, list):
+                        context.extend(
+                            str(item) for item in raw if isinstance(item, str) and item.strip()
+                        )
+                guard_error = fuzzy_preference_guardrail(
+                    context,
+                    request.mutations,
+                    summary=request.summary,
+                    existing_rules=list(self.query_port.list_rules()),
+                )
+                if guard_error is not None:
+                    raise guard_error
                 return {
                     "ok": True,
                     "kind": "proposal_request",

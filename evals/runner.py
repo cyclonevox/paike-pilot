@@ -150,6 +150,7 @@ class SolverEvalCase:
     max_moved_ratio: float | None = None
     min_stability_ratio: float | None = None
     forbidden_event_slots: tuple[tuple[str, int, int], ...] = ()
+    time_limit_sec: float = 30.0
 
 
 @dataclass
@@ -300,6 +301,7 @@ def _execute_solve_case(
         allow_partial=case.allow_partial,
         base_placements=base_placements,
         base_soft_penalty=base_soft_penalty,
+        time_limit_sec=case.time_limit_sec,
     )
     solved[case.case_id] = _SolvedCaseState(fixture=fixture, result=result)
 

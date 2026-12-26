@@ -25,7 +25,7 @@ echo "==> ruff check server evals"
 echo "==> mypy server/app evals"
 "$MYPY" server/app evals
 
-echo "==> arch_lint (8 rules) + --self-test"
+echo "==> arch_lint (9 rules) + --self-test"
 "$PY" scripts/arch_lint.py
 "$PY" scripts/arch_lint.py --self-test
 

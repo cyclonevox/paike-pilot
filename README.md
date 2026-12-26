@@ -41,8 +41,8 @@ CI（GitHub Actions，Python 3.12）：ruff、mypy、arch_lint、pytest v2、ver
 
 ## 防跑偏：倒三角信任金字塔（Inverse Trust Pyramid）
 - **Layer 1 最宽**：语义 ID 品牌类型、Pydantic 状态机不变量、`agent/guardrails.py` 代码级护栏（模糊偏好硬写直接拦截）。
-- **Layer 2 次宽**：`mypy` + `ruff` + `scripts/arch_lint.py` 8 条架构铁律 + 独立校验 + 三档 Eval。
-- **Layer 3 极薄**：Prompt ≤45 行/1500 字符，AGENTS.md ≤75 行，不重复工具 schema。
+- **Layer 2 次宽**：`mypy` + `ruff` + `scripts/arch_lint.py` 9 条门禁（含旧 v1 残留禁令）+ 独立校验 + 三档 Eval。
+- **Layer 3 极薄**：SYSTEM_PROMPT ≤50 行/1600 字符，AGENTS.md ≤80 行，不重复工具 schema。
 - **Layer 4 人工审批**：只看业务 Diff 与结构化告警。
 - **Encode Lessons in Structure**：同一问题提醒第二次，必须下沉成代码门禁/强类型/单测，禁止堆文字规则。
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """paike-pilot 架构边界 & 倒三角信任金字塔静态门禁（纯 AST，零第三方依赖）。
 
-强制 8 条铁律：
+强制 9 条铁律：
 1. app.domain 零框架/IO/求解器依赖
 2. app.verifier 独立校验红线（禁止 app.solver / ortools）
 3. app.solver 纯求解核隔离
@@ -10,6 +10,7 @@
 6. app.api 薄路由壳纪律（禁止 sqlite3 / ortools）
 7. Layer-3 篇幅预算硬门禁（SYSTEM_PROMPT <= 50 行且 <= 1600 字符；AGENTS.md <= 80 行）
 8. Tier-1 规则枚举成对完备性（5 类原语在 solver/verifier 均有显式分支）
+9. 禁止导入已清退的旧 v1 残留模块（app.scheduler / app.constraint_ir / app.v2_proto / harness）
 
 用法：
   python scripts/arch_lint.py             # 检查当前仓库，违规退出 1
@@ -87,6 +88,12 @@ FORBIDDEN_BY_PACKAGE: tuple[tuple[str, frozenset[str], frozenset[str], str], ...
 PROMPT_BUDGET_LINES = 50
 PROMPT_BUDGET_CHARS = 1600
 AGENTS_BUDGET_LINES = 80
+LEGACY_MODULE_PREFIXES: tuple[str, ...] = (
+    "app.scheduler",
+    "app.constraint_ir",
+    "app.v2_proto",
+    "harness",
+)
 
 
 @dataclass(frozen=True)
@@ -194,6 +201,24 @@ def _layer_for_prefix(prefix: str) -> str:
     if prefix.startswith("server/app/agent"):
         return "5-agent"
     return "6-api"
+
+
+def _check_legacy_imports(path: str, tree: ast.AST) -> list[Violation]:
+    violations: list[Violation] = []
+    for lineno, imported in iter_imports(path, tree):
+        for legacy in LEGACY_MODULE_PREFIXES:
+            if imported == legacy or imported.startswith(legacy + "."):
+                violations.append(
+                    Violation(
+                        rule="L9-legacy-v1",
+                        path=path,
+                        line=lineno,
+                        message=f"禁止导入已清退的旧 v1 残留模块 {legacy}（实际导入 {imported}）",
+                        fix="改用 v2 的 app.domain / app.api / evals 模块，旧 v1 代码已全部清退",
+                    )
+                )
+                break
+    return violations
 
 
 def _extract_system_prompt(source: str) -> tuple[int, str] | None:
@@ -404,6 +429,7 @@ def lint_files(files: Mapping[str, str]) -> list[Violation]:
             )
             continue
         violations.extend(_check_import_boundaries(path, tree))
+        violations.extend(_check_legacy_imports(path, tree))
     violations.extend(_check_layer3_budgets(files))
     violations.extend(_check_rule_parity(files))
     return violations
@@ -535,6 +561,19 @@ def _self_test() -> int:
         "L8 verifier missing Tier-1 branch",
         with_patch("server/app/verifier/checker.py", missing_branch),
         "L8-rule-parity",
+    ))
+    cases.append((
+        "L9 legacy app.scheduler import",
+        with_patch(
+            "server/app/domain/bad_legacy.py",
+            "from app.scheduler import solve\n",
+        ),
+        "L9-legacy-v1",
+    ))
+    cases.append((
+        "L9 legacy harness import",
+        with_patch("evals/bad_legacy.py", "import harness\n"),
+        "L9-legacy-v1",
     ))
 
     failures: list[str] = []
