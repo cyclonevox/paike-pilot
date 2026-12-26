@@ -31,6 +31,14 @@ jobs:
       - name: Ruff
         run: ruff check server evals
 
+      - name: Mypy
+        run: mypy server/app evals
+
+      - name: Architecture lint (Inverse Trust Pyramid)
+        run: |
+          python scripts/arch_lint.py
+          python scripts/arch_lint.py --self-test
+
       - name: Pytest v2
         run: pytest server/tests/v2 -q
 

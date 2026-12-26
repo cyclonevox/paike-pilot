@@ -11,6 +11,26 @@
 - **独立校验红线**：`app.solver` 求解，`app.verifier` 独立重算硬约束/软罚分；verifier 禁止 import solver。
   任何课表落库前必须校验通过。
 
+## 1b. 倒三角信任金字塔（Inverse Trust Pyramid）
+
+防跑偏不靠堆 Prompt，而靠最宽的高杠杆层用确定性代码兜底：
+
+| 层 | 职责 | 落地 |
+|---|---|---|
+| Layer 1（最宽） | 代码库架构 & 非法状态不可表示 | `domain` 语义 ID 品牌类型；`AgentSessionRecord`/`SolveResult`/`VerifyReport` 状态机不变量；`agent/guardrails.py` 确定性防偏护栏 |
+| Layer 2（次宽） | 静态分析 & 确定性机器门禁 | `mypy` + `ruff` + `scripts/arch_lint.py` 8 条架构铁律 + 独立校验 + 三档 Eval |
+| Layer 3（窄） | 极薄自然语言 Prompt & 宪法 | `SYSTEM_PROMPT` ≤50 行/1600 字符（工程内控 ≤45/1500）、`AGENTS.md` ≤80 行（内控 ≤75） |
+| Layer 4（最窄） | 人工审批 | 只看业务 Diff、结构化 warnings 与冲突核 |
+
+**Encode Lessons in Structure**：同一问题提醒第二次，禁止再加文字规则；必须下沉为
+`scripts/arch_lint.py` / `mypy` / 强类型不变量 / `guardrails.py` / 单测。
+
+架构铁律（`scripts/arch_lint.py` 静态强制，违规即 `make lint`/CI 失败）：
+1. `app.domain` 零框架/IO/求解器依赖；2. `app.verifier` 禁 `app.solver`/`ortools`；
+3. `app.solver` 纯求解核隔离；4. `app.commands/queries` 协议隔离，不耦合 solver/verifier 实现；
+5. `app.agent` 只经端口访问，禁 `app.infra`/`sqlite3`/`fastapi`/`app.solver`/`app.verifier`；
+6. `app.api` 薄路由壳，禁 `sqlite3`/`ortools`；7. Layer-3 篇幅预算；8. Tier-1 规则枚举在 solver/verifier 成对完备。
+
 ## 2. 分层结构
 
 ```
@@ -22,8 +42,9 @@ server/app/
 ├── commands/   # CQRS 写侧：SQLiteCommandService（原子 mutation 批、落库门禁、回滚）
 ├── queries/    # CQRS 读侧：SQLiteQueryService
 ├── io/         # 精简 Excel master.xlsx / timetable.xlsx 导入导出
-├── agent/      # ReAct AgentRuntime、6 工具、HITL、防偏审计、LLM transport、eval_adapter
+├── agent/      # ReAct AgentRuntime、6 工具、HITL、guardrails.py、LLM transport
 └── api/        # 薄 FastAPI 路由：deps 装配、DomainError 异常映射、5 组 /api/v2 路由
+scripts/arch_lint.py  # 架构边界 AST Lint + 倒三角预算门禁（含 --self-test）
 ```
 
 依赖方向：`api → commands/queries/agent/io → domain/infra/solver/verifier`；
@@ -73,8 +94,10 @@ L0 常识包 `build_default_school_presets()` 全为 `source=preset, hard=False`
 - `AgentRuntime` 状态机：`idle → waiting_approval → idle`。
 - 6 工具：`query_roster` / `query_rules` / `query_schedule` / `dry_run_solve` /
   `propose_changes` / `ask_user`。
-- 防偏护栏（代码级确定性，不靠 prompt）：
-  - 模糊偏好写 `hard=False` 才允许；修改/删除/降级已有硬规则注入醒目 warning；
+- 防偏护栏（集中在 `agent/guardrails.py`，代码级确定性，不靠 prompt）：
+  - 模糊偏好（尽量/少排/别太累/错开/优先/最好/别太多）且无明确强制词时，
+    对 `hard=True` 提案直接以 `GUARDRAIL_FUZZY_HARD_RULE` 拦截并返回结构化自纠反馈；
+  - 修改/删除/降级已有硬规则注入醒目 warning；
   - 大面积扰动（`churn_warning`）与缺排/冲突强制附加 warnings；
   - 缓存/强制沙箱试算，独立校验未通过拦截提案；
   - 无解或 PARTIAL 时调用冲突诊断暴露 `conflict_rule_ids/conflict_notes`，严禁静默删课；
@@ -107,5 +130,6 @@ L0 常识包 `build_default_school_presets()` 全为 `source=preset, hard=False`
 
 ## 9. 目录与演进
 
-评测：`evals/` 三档（A 20 班压测 / B 18 班真实中学 5 轮微调 / C 口误模糊与防偏对抗）。
+评测：`evals/` 三档（A 20 班压测 / B 18 班真实中学 5 轮微调 / C 口误模糊与防偏对抗）；
+`server/tests/v2/test_inverse_pyramid.py` 锁定倒三角四层防退化行为。
 后续可扩展：Tier-2 沙箱规则执行器、教室维度、异步任务化；均在现有 domain 端口内演进。

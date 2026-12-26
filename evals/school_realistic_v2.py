@@ -15,17 +15,23 @@ from app.domain import (
     AvailabilityRule,
     CardinalityRule,
     ClassGroup,
+    ClassId,
     Course,
+    CourseId,
     Event,
+    EventId,
     EventSelector,
     PinRule,
     ResourceCapacityRule,
     ResourcePool,
+    ResourcePoolId,
     Rule,
+    RuleId,
     SequenceRule,
     Settings,
     SlotSelector,
     Teacher,
+    TeacherId,
     build_default_school_presets,
 )
 
@@ -185,23 +191,23 @@ HOMEROOM_TEACHER_IDS: dict[str, str] = {
     "cl_9_6": "t_english_6",
 }
 
-B_UNV_CHINESE_GROUP_RULE_ID = "b_unavail_chinese_group_wed_pm"
-B_UNV_MATH_GROUP_RULE_ID = "b_unavail_math_group_tue_pm"
-B_UNV_ENGLISH_GROUP_RULE_ID = "b_unavail_english_group_thu_pm"
-B_UNV_SCIENCE_GROUP_RULE_ID = "b_unavail_science_group_fri_pm"
-B_UNV_HUMANITIES_GROUP_RULE_ID = "b_unavail_humanities_group_mon_am"
-B_SCIENCE_BLOCK_RULE_ID = "b_science_block_2"
-B_SCIENCE_DAILY_MAX_RULE_ID = "b_science_daily_max_2"
+B_UNV_CHINESE_GROUP_RULE_ID = RuleId("b_unavail_chinese_group_wed_pm")
+B_UNV_MATH_GROUP_RULE_ID = RuleId("b_unavail_math_group_tue_pm")
+B_UNV_ENGLISH_GROUP_RULE_ID = RuleId("b_unavail_english_group_thu_pm")
+B_UNV_SCIENCE_GROUP_RULE_ID = RuleId("b_unavail_science_group_fri_pm")
+B_UNV_HUMANITIES_GROUP_RULE_ID = RuleId("b_unavail_humanities_group_mon_am")
+B_SCIENCE_BLOCK_RULE_ID = RuleId("b_science_block_2")
+B_SCIENCE_DAILY_MAX_RULE_ID = RuleId("b_science_daily_max_2")
 
-B1_UNAVAIL_RULE_ID = "b1_unavail_math_1_thu_am"
-B2_UNAVAIL_RULE_ID = "b2_unavail_g7_homeroom_tue_pm"
-B3_LAB_CAPACITY_RULE_ID = "b3_lab_capacity_1_wed_pm"
-B4_SOFT_RULE_ID = "b4_soft_pe_avoid_mon_p1"
-B5_PIN_RULE_ID = "b5_pin_chinese_7_1_wed_p5"
+B1_UNAVAIL_RULE_ID = RuleId("b1_unavail_math_1_thu_am")
+B2_UNAVAIL_RULE_ID = RuleId("b2_unavail_g7_homeroom_tue_pm")
+B3_LAB_CAPACITY_RULE_ID = RuleId("b3_lab_capacity_1_wed_pm")
+B4_SOFT_RULE_ID = RuleId("b4_soft_pe_avoid_mon_p1")
+B5_PIN_RULE_ID = RuleId("b5_pin_chinese_7_1_wed_p5")
 
-B1_TEACHER_ID = "t_math_1"
-B4_FORBIDDEN_EVENT_SLOT: tuple[str, int, int] = ("ev_7_1_pe", 1, 1)
-B5_EXPECTED_CONFLICT_RULE_IDS: tuple[str, ...] = (
+B1_TEACHER_ID = TeacherId("t_math_1")
+B4_FORBIDDEN_EVENT_SLOT: tuple[EventId, int, int] = (EventId("ev_7_1_pe"), 1, 1)
+B5_EXPECTED_CONFLICT_RULE_IDS: tuple[RuleId, ...] = (
     B5_PIN_RULE_ID,
     B_UNV_CHINESE_GROUP_RULE_ID,
 )
@@ -217,27 +223,27 @@ TIER_B_CASE_IDS: tuple[str, ...] = (
 )
 
 
-def class_id(grade: str, number: int) -> str:
-    return f"cl_{GRADE_NUMBER[grade]}_{number}"
+def class_id(grade: str, number: int) -> ClassId:
+    return ClassId(f"cl_{GRADE_NUMBER[grade]}_{number}")
 
 
 def class_name(grade: str, number: int) -> str:
     return f"{grade}{number}班"
 
 
-def course_id(grade: str, subject: str) -> str:
-    return f"co_{GRADE_NUMBER[grade]}_{SUBJECT_CODES[subject]}"
+def course_id(grade: str, subject: str) -> CourseId:
+    return CourseId(f"co_{GRADE_NUMBER[grade]}_{SUBJECT_CODES[subject]}")
 
 
-def event_id(grade: str, number: int, subject: str) -> str:
-    return f"ev_{GRADE_NUMBER[grade]}_{number}_{SUBJECT_CODES[subject]}"
+def event_id(grade: str, number: int, subject: str) -> EventId:
+    return EventId(f"ev_{GRADE_NUMBER[grade]}_{number}_{SUBJECT_CODES[subject]}")
 
 
-def teacher_ids(prefix: str, count: int) -> tuple[str, ...]:
-    return tuple(f"t_{prefix}_{idx}" for idx in range(1, count + 1))
+def teacher_ids(prefix: str, count: int) -> tuple[TeacherId, ...]:
+    return tuple(TeacherId(f"t_{prefix}_{idx}") for idx in range(1, count + 1))
 
 
-def _all_class_refs() -> list[tuple[str, str, int]]:
+def _all_class_refs() -> list[tuple[str, int, int]]:
     return [
         (grade, GRADE_NUMBER[grade], number)
         for grade in GRADES
@@ -245,51 +251,50 @@ def _all_class_refs() -> list[tuple[str, str, int]]:
     ]
 
 
-def _teacher_for(grade: str, number: int, subject: str) -> str:
+def _teacher_for(grade: str, number: int, subject: str) -> TeacherId:
     grade_idx = GRADES.index(grade)
     global_idx = grade_idx * CLASSES_PER_GRADE + (number - 1)
     grade_num = GRADE_NUMBER[grade]
     if subject == "语文":
-        return f"t_chinese_{global_idx // 2 + 1}"
+        return TeacherId(f"t_chinese_{global_idx // 2 + 1}")
     if subject == "数学":
-        return f"t_math_{global_idx // 3 + 1}"
+        return TeacherId(f"t_math_{global_idx // 3 + 1}")
     if subject == "英语":
-        return f"t_english_{global_idx // 3 + 1}"
+        return TeacherId(f"t_english_{global_idx // 3 + 1}")
     if subject == "物理":
         g89_idx = (grade_idx - 1) * CLASSES_PER_GRADE + (number - 1)
-        return f"t_physics_{g89_idx // 4 + 1}"
+        return TeacherId(f"t_physics_{g89_idx // 4 + 1}")
     if subject == "化学":
-        return "t_chem_1"
+        return TeacherId("t_chem_1")
     if subject == "政治":
-        return f"t_politics_{grade_num - 6}"
+        return TeacherId(f"t_politics_{grade_num - 6}")
     if subject == "历史":
-        return f"t_history_{grade_num - 6}"
+        return TeacherId(f"t_history_{grade_num - 6}")
     if subject == "地理":
-        return "t_geo_1" if grade_num == 7 else "t_geo_2"
+        return TeacherId("t_geo_1" if grade_num == 7 else "t_geo_2")
     if subject == "生物":
-        return "t_bio_1" if grade_num == 7 else "t_bio_2"
+        return TeacherId("t_bio_1" if grade_num == 7 else "t_bio_2")
     if subject == "体育":
-        return f"t_pe_{global_idx // 3 + 1}"
+        return TeacherId(f"t_pe_{global_idx // 3 + 1}")
     if subject == "音乐":
-        return "t_music_1"
+        return TeacherId("t_music_1")
     if subject == "美术":
-        return "t_art_1"
+        return TeacherId("t_art_1")
     if subject == "信息技术":
-        return "t_it_1"
+        return TeacherId("t_it_1")
     if subject == "劳动":
-        return "t_labor_1"
+        return TeacherId("t_labor_1")
     if subject == "心理健康":
-        return "t_psych_1"
+        return TeacherId("t_psych_1")
     if subject == "综合实践":
-        return "t_practice_1" if grade_num == 7 else "t_practice_2"
+        return TeacherId("t_practice_1" if grade_num == 7 else "t_practice_2")
     if subject == "班会":
-        return HOMEROOM_TEACHER_IDS[class_id(grade, number)]
+        return TeacherId(HOMEROOM_TEACHER_IDS[str(class_id(grade, number))])
     raise KeyError(f"未知科目: {subject}")
-
 
 def _build_teachers() -> tuple[Teacher, ...]:
     return tuple(
-        Teacher(id=tid, name=name, note=subject)
+        Teacher(id=TeacherId(tid), name=name, note=subject)
         for tid, name, subject in TEACHER_SPECS
     )
 
@@ -316,16 +321,16 @@ def _build_events() -> tuple[Event, ...]:
         for number in range(1, CLASSES_PER_GRADE + 1):
             cid = class_id(grade, number)
             for subject, weekly in WEEKLY_PLAN[grade].items():
-                demands: dict[str, int] = {}
+                demands: dict[ResourcePoolId, int] = {}
                 tags: tuple[str, ...] = ()
                 if subject == "体育":
-                    demands = {"playground": 1}
+                    demands = {ResourcePoolId("playground"): 1}
                     tags = ("pe",)
                 elif subject == "信息技术":
-                    demands = {"computer_room": 1}
+                    demands = {ResourcePoolId("computer_room"): 1}
                     tags = ("it",)
                 elif subject in ("物理", "化学"):
-                    demands = {"lab": 1}
+                    demands = {ResourcePoolId("lab"): 1}
                     tags = ("science",)
                 events.append(
                     Event(
@@ -347,12 +352,12 @@ def _build_events() -> tuple[Event, ...]:
 def _build_school_rules() -> tuple[Rule, ...]:
     settings = SETTINGS_REALISTIC
     presets = build_default_school_presets(settings)
-    science_group = (
+    science_group: tuple[TeacherId, ...] = (
         *teacher_ids("physics", 3),
-        "t_chem_1",
+        TeacherId("t_chem_1"),
         *teacher_ids("bio", 2),
     )
-    humanities_group = (
+    humanities_group: tuple[TeacherId, ...] = (
         *teacher_ids("politics", 3),
         *teacher_ids("history", 3),
         *teacher_ids("geo", 2),
@@ -419,31 +424,31 @@ def _build_school_rules() -> tuple[Rule, ...]:
             note="理化连堂日可两节，每天至多2节",
         ),
         ResourceCapacityRule(
-            id="b_playground_capacity_3",
+            id=RuleId("b_playground_capacity_3"),
             selector=EventSelector(course_shorts=("体育",)),
             capacity=3,
             demand_mode="pool",
-            pool_id="playground",
+            pool_id=ResourcePoolId("playground"),
             hard=True,
             source="manual",
             note="操场同时最多3个班上体育",
         ),
         ResourceCapacityRule(
-            id="b_computer_room_capacity_1",
+            id=RuleId("b_computer_room_capacity_1"),
             selector=EventSelector(course_shorts=("信息技术",)),
             capacity=1,
             demand_mode="pool",
-            pool_id="computer_room",
+            pool_id=ResourcePoolId("computer_room"),
             hard=True,
             source="manual",
             note="计算机房一间，同一时段至多1个班",
         ),
         ResourceCapacityRule(
-            id="b_lab_capacity_2",
+            id=RuleId("b_lab_capacity_2"),
             selector=EventSelector(course_shorts=("物理", "化学")),
             capacity=2,
             demand_mode="pool",
-            pool_id="lab",
+            pool_id=ResourcePoolId("lab"),
             hard=True,
             source="manual",
             note="理化实验室同时最多2个班",
@@ -461,9 +466,9 @@ def _build_realistic_base() -> SchoolFixture:
         classes=_build_classes(),
         courses=_build_courses(),
         resource_pools=(
-            ResourcePool(id="playground", name="操场", capacity=3, note="同时最多3个班上体育"),
-            ResourcePool(id="computer_room", name="计算机房", capacity=1, note="一间机房"),
-            ResourcePool(id="lab", name="理化实验室", capacity=2, note="理化实验共用"),
+            ResourcePool(id=ResourcePoolId("playground"), name="操场", capacity=3, note="同时最多3个班上体育"),
+            ResourcePool(id=ResourcePoolId("computer_room"), name="计算机房", capacity=1, note="一间机房"),
+            ResourcePool(id=ResourcePoolId("lab"), name="理化实验室", capacity=2, note="理化实验共用"),
         ),
         events=_build_events(),
         rules=_build_school_rules(),
@@ -483,7 +488,7 @@ def build_school_realistic_v2(
 
 def _round_rules() -> dict[str, Rule]:
     g7_homeroom_teachers = tuple(
-        HOMEROOM_TEACHER_IDS[class_id("七年级", n)] for n in range(1, 7)
+        TeacherId(HOMEROOM_TEACHER_IDS[str(class_id("七年级", n))]) for n in range(1, 7)
     )
     return {
         "B1": AvailabilityRule(
@@ -507,7 +512,7 @@ def _round_rules() -> dict[str, Rule]:
             selector=EventSelector(course_shorts=("物理", "化学")),
             capacity=1,
             demand_mode="pool",
-            pool_id="lab",
+            pool_id=ResourcePoolId("lab"),
             slots=SlotSelector(days=(3,), periods=(5, 6, 7, 8)),
             hard=True,
             source="manual",
@@ -529,7 +534,7 @@ def _round_rules() -> dict[str, Rule]:
         ),
         "B5": PinRule(
             id=B5_PIN_RULE_ID,
-            selector=EventSelector(event_ids=("ev_7_1_chinese",)),
+            selector=EventSelector(event_ids=(EventId("ev_7_1_chinese"),)),
             day=3,
             period=5,
             hard=True,

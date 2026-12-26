@@ -17,7 +17,17 @@ from pydantic import (
     model_validator,
 )
 
-from .models import DomainError, Event, Settings
+from .models import (
+    ClassId,
+    CourseId,
+    DomainError,
+    Event,
+    EventId,
+    ResourcePoolId,
+    RuleId,
+    Settings,
+    TeacherId,
+)
 
 RuleSource = Literal["manual", "agent", "preset"]
 
@@ -27,8 +37,8 @@ class _FrozenRuleModel(BaseModel):
 
 
 def _validate_opt_str_tuple(
-    v: tuple[str, ...] | None, field_name: str,
-) -> tuple[str, ...] | None:
+    v: tuple[Any, ...] | None, field_name: str,
+) -> tuple[Any, ...] | None:
     if v is None:
         return None
     cleaned = tuple(dict.fromkeys(x.strip() for x in v if x.strip()))
@@ -39,10 +49,10 @@ def _validate_opt_str_tuple(
 
 class EventSelector(_FrozenRuleModel):
     """Matches a subset of Events; None on any dimension means wildcard."""
-    event_ids: tuple[str, ...] | None = None
-    teacher_ids: tuple[str, ...] | None = None
-    class_ids: tuple[str, ...] | None = None
-    course_ids: tuple[str, ...] | None = None
+    event_ids: tuple[EventId, ...] | None = None
+    teacher_ids: tuple[TeacherId, ...] | None = None
+    class_ids: tuple[ClassId, ...] | None = None
+    course_ids: tuple[CourseId, ...] | None = None
     course_names: tuple[str, ...] | None = None
     course_shorts: tuple[str, ...] | None = None
     grades: tuple[str, ...] | None = None
@@ -54,8 +64,8 @@ class EventSelector(_FrozenRuleModel):
     )
     @classmethod
     def _check_non_empty_when_present(
-        cls, v: tuple[str, ...] | None, info,
-    ) -> tuple[str, ...] | None:
+        cls, v: tuple[Any, ...] | None, info,
+    ) -> tuple[Any, ...] | None:
         return _validate_opt_str_tuple(v, info.field_name)
 
     def matches(self, ev: Event) -> bool:
@@ -119,7 +129,7 @@ class SlotSelector(_FrozenRuleModel):
 
 
 class _BaseRule(_FrozenRuleModel):
-    id: str
+    id: RuleId
     hard: bool = True
     weight: int = Field(default=10, ge=0)
     enabled: bool = True
@@ -175,7 +185,7 @@ class ResourceCapacityRule(_BaseRule):
     selector: EventSelector = Field(default_factory=EventSelector)
     capacity: int = Field(ge=1)
     demand_mode: Literal["unit", "class_count", "pool"] = "unit"
-    pool_id: str | None = None
+    pool_id: ResourcePoolId | None = None
     slots: SlotSelector = Field(default_factory=SlotSelector)
 
     @model_validator(mode="after")

@@ -6,7 +6,7 @@ disable any commonsense rule without hidden solver heuristics.
 """
 from __future__ import annotations
 
-from .models import Settings
+from .models import RuleId, Settings
 from .rules import (
     AvailabilityRule,
     CardinalityRule,
@@ -45,7 +45,7 @@ def build_default_school_presets(
     presets: list[Rule] = [
         # 1. 同班同科每日分布均匀（软上限 max_n=1，自然把 6 节语文均匀拆为 2+1+1+1+1）
         CardinalityRule(
-            id="preset_even_daily_spread",
+            id=RuleId("preset_even_daily_spread"),
             selector=EventSelector(),
             group_by="event",
             window="day",
@@ -62,7 +62,7 @@ def build_default_school_presets(
     if core_courses and s.afternoon_period_tuple:
         presets.append(
             AvailabilityRule(
-                id="preset_core_prefer_morning",
+                id=RuleId("preset_core_prefer_morning"),
                 selector=EventSelector(course_shorts=core_courses),
                 slots=SlotSelector(days=None, periods=s.afternoon_period_tuple),
                 hard=False,
@@ -77,7 +77,7 @@ def build_default_school_presets(
     if pe_courses and core_courses:
         presets.append(
             SequenceRule(
-                id="preset_no_core_after_pe",
+                id=RuleId("preset_no_core_after_pe"),
                 mode="no_follow",
                 groups=(
                     EventSelector(course_shorts=pe_courses),
@@ -94,7 +94,7 @@ def build_default_school_presets(
     # 4a. 教师单日总课时防过载
     presets.append(
         CardinalityRule(
-            id="preset_teacher_daily_load",
+            id=RuleId("preset_teacher_daily_load"),
             selector=EventSelector(),
             group_by="teacher",
             window="day",
@@ -112,7 +112,7 @@ def build_default_school_presets(
         am_cap = len(s.morning_period_tuple) - 1
         presets.append(
             CardinalityRule(
-                id="preset_teacher_morning_saturation",
+                id=RuleId("preset_teacher_morning_saturation"),
                 selector=EventSelector(),
                 group_by="teacher",
                 window="day",
@@ -130,7 +130,7 @@ def build_default_school_presets(
         pm_cap = len(s.afternoon_period_tuple) - 1
         presets.append(
             CardinalityRule(
-                id="preset_teacher_afternoon_saturation",
+                id=RuleId("preset_teacher_afternoon_saturation"),
                 selector=EventSelector(),
                 group_by="teacher",
                 window="day",

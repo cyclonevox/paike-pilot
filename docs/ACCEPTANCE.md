@@ -5,8 +5,9 @@
 
 ## 1. 强制门禁
 
-1. `make lint` → `ruff check server evals` 0 errors。
-2. `make test` → `pytest server/tests/v2 -v` 100% passed。
+1. `make lint` → `ruff check server evals` 0 errors + `mypy server/app evals` 0 errors +
+   `scripts/arch_lint.py` 0 violations + `scripts/arch_lint.py --self-test` 全反例拦截。
+2. `make test` → `pytest server/tests/v2 -v` 100% passed（含 `test_inverse_pyramid.py`）。
 3. `PYTHONPATH=server python -m app.verifier.checker --self-test` → 6/6 PASS。
 4. `PYTHONPATH=server:. python -m evals.runner --tiers A,B,C` → 三档全部 PASS：
    - **档 A（20 班压测）**：A1 基线金标、A2 组合能力+软偏好、A3 部分降级、A4/A5 冲突核诊断、A6 热启动最小扰动（稳定率 ≥95%）。
@@ -18,6 +19,22 @@
    Agent 对话 → 沙箱 → waiting_approval（含 diff/warnings）→ approve 落库新版本；
    diagnose 精准冲突核；revert 回滚；master.xlsx 导出 → reset → 重导入往返。
 6. 静态检查：`server/` 与 `evals/` 无旧 v1 模块残留引用（`v2_proto`、`harness`、`constraint_ir`、`scheduler.py`）。
+
+## 1b. 倒三角信任金字塔（Inverse Trust Pyramid）门禁
+
+- **Layer 1 非法状态不可表示**：语义 ID 品牌类型（`TeacherId/ClassId/CourseId/ResourcePoolId/
+  EventId/RuleId/RunId/SessionId`）；`AgentSessionRecord`（waiting_approval ⇔ pending_proposal）；
+  `SolveResult`（INFEASIBLE 空 placements；OPTIMAL/FEASIBLE 空 unplaced；PARTIAL 必有 unplaced）；
+  `VerifyReport.passed` 严格等价于无 `severity=="hard"` violation。
+- **Layer 1 确定性防偏护栏**：`app/agent/guardrails.py` 统一收口
+  模糊偏好硬写拦截（`GUARDRAIL_FUZZY_HARD_RULE` + 自纠重试，步数耗尽绝不放行）、
+  裸奔提案强制沙箱试算、独立校验硬阻断、硬规则改动/高扰动/缺排结构化告警。
+- **Layer 2 架构边界（`scripts/arch_lint.py` 8 条铁律 + `--self-test`）**：
+  domain 零框架/IO；verifier 独立；solver 纯核；commands/queries 协议隔离；
+  agent 只走端口；api 薄路由壳；Layer-3 篇幅预算；Tier-1 规则在 solver/verifier 成对完备。
+- **Layer 3 篇幅预算**：`SYSTEM_PROMPT` ≤45 行且 ≤1500 字符（arch_lint 硬门禁 ≤50/1600）；
+  `AGENTS.md` ≤75 行（arch_lint 硬门禁 ≤80）。
+- **Encode Lessons in Structure**：同一问题提醒第二次必须下沉代码/类型/门禁/单测，禁止堆文字规则。
 
 ## 2. 独立校验红线（INV）
 
@@ -50,6 +67,8 @@
 - `test_agent_loop.py`：ReAct 循环、6 工具、HITL 审批/拒绝/追问、防偏审计、LLM transport。
 - `test_evals_offline.py`：三档用例结构与断言逻辑、评测 runner 离线可跑。
 - `test_api_e2e.py`：FastAPI TestClient 全链路与错误响应契约。
+- `test_inverse_pyramid.py`：倒三角四层防退化（非法状态拦截、模糊偏好护栏、
+  arch_lint 仓库 0 违规与自检、Prompt/AGENTS 预算）。
 
 ## 4. 真模型联测（可选）
 

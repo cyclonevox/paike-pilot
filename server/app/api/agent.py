@@ -6,7 +6,7 @@ from typing import Any
 from fastapi import APIRouter, Body, Depends
 from pydantic import BaseModel
 
-from ..domain import DomainError
+from ..domain import DomainError, SessionId
 from .deps import AppServices, get_services
 
 router = APIRouter(prefix="/api/v2/agent", tags=["v2-agent"])
@@ -24,7 +24,7 @@ class RejectRequest(BaseModel):
 def get_session(
     session_id: str, services: AppServices = Depends(get_services)
 ) -> dict[str, Any]:
-    session = services.query.get_session(session_id)
+    session = services.query.get_session(SessionId(session_id))
     if session is None:
         raise DomainError(
             "SESSION_NOT_FOUND", f"会话不存在：{session_id}", {"session_id": session_id}
@@ -40,7 +40,7 @@ def send_message(
 ) -> dict[str, Any]:
     if not payload.message.strip():
         raise DomainError("INVALID_PAYLOAD", "message 不能为空")
-    response = services.runtime.handle_message(session_id, payload.message)
+    response = services.runtime.handle_message(SessionId(session_id), payload.message)
     return response.model_dump(mode="json")
 
 
@@ -48,7 +48,7 @@ def send_message(
 def approve_proposal(
     session_id: str, services: AppServices = Depends(get_services)
 ) -> dict[str, Any]:
-    result = services.runtime.approve(session_id)
+    result = services.runtime.approve(SessionId(session_id))
     return result.model_dump(mode="json")
 
 
@@ -59,5 +59,5 @@ def reject_proposal(
     services: AppServices = Depends(get_services),
 ) -> dict[str, Any]:
     reason = payload.reason if payload is not None else ""
-    response = services.runtime.reject(session_id, reason)
+    response = services.runtime.reject(SessionId(session_id), reason)
     return response.model_dump(mode="json")

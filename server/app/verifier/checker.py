@@ -12,11 +12,17 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 
 from ..domain.models import (
+    ClassId,
+    CourseId,
     CustomRuleHook,
     CustomRuleSpec,
     Event,
+    EventId,
     Placement,
+    ResourcePoolId,
+    RuleId,
     Settings,
+    TeacherId,
     UnplacedItem,
     VerifyReport,
     Violation,
@@ -57,8 +63,8 @@ def _hard(
     *,
     code: str,
     message: str,
-    rule_id: str | None = None,
-    event_id: str | None = None,
+    rule_id: RuleId | None = None,
+    event_id: EventId | None = None,
     day: int | None = None,
     period: int | None = None,
 ) -> None:
@@ -80,10 +86,10 @@ def _soft(
     *,
     code: str,
     message: str,
-    rule_id: str,
+    rule_id: RuleId,
     count: int,
     weight: int,
-    event_id: str | None = None,
+    event_id: EventId | None = None,
     day: int | None = None,
     period: int | None = None,
 ) -> None:
@@ -121,10 +127,10 @@ def verify_schedule(
     periods = settings.periods_per_day
 
     # ---- Physical invariants ----
-    teacher_slot_cnt: Counter[tuple[str, int, int]] = Counter()
-    class_slot_cnt: Counter[tuple[str, int, int]] = Counter()
-    event_slot_cnt: Counter[tuple[str, int, int]] = Counter()
-    placed_by_event: Counter[str] = Counter()
+    teacher_slot_cnt: Counter[tuple[TeacherId, int, int]] = Counter()
+    class_slot_cnt: Counter[tuple[ClassId, int, int]] = Counter()
+    event_slot_cnt: Counter[tuple[EventId, int, int]] = Counter()
+    placed_by_event: Counter[EventId] = Counter()
 
     for pl in placements:
         if not (1 <= pl.day <= days and 1 <= pl.period <= periods):
@@ -167,40 +173,39 @@ def verify_schedule(
         for cid in ev.class_ids:
             class_slot_cnt[(cid, pl.day, pl.period)] += 1
 
-    for (tid, d, p), cnt in sorted(teacher_slot_cnt.items()):
+    for (tid_key, d, p), cnt in sorted(teacher_slot_cnt.items()):
         if cnt > 1:
             _hard(
                 rep,
                 code="INV_TEACHER_CLASH",
-                message=f"INV-1 老师撞课: {tid} 周{d}第{p}节 被排 {cnt} 次",
+                message=f"INV-1 老师撞课: {tid_key} 周{d}第{p}节 被排 {cnt} 次",
                 day=d,
                 period=p,
             )
-    for (cid, d, p), cnt in sorted(class_slot_cnt.items()):
+    for (cid_key, d, p), cnt in sorted(class_slot_cnt.items()):
         if cnt > 1:
             _hard(
                 rep,
                 code="INV_CLASS_CLASH",
-                message=f"INV-2 班级撞课: {cid} 周{d}第{p}节 被排 {cnt} 次",
+                message=f"INV-2 班级撞课: {cid_key} 周{d}第{p}节 被排 {cnt} 次",
                 day=d,
                 period=p,
             )
-    for (eid, d, p), cnt in sorted(event_slot_cnt.items()):
+    for (eid_key, d, p), cnt in sorted(event_slot_cnt.items()):
         if cnt > 1:
             _hard(
                 rep,
                 code="INV_DUPLICATE_SLOT",
-                message=f"INV-3 同事件同格重复: {eid} 周{d}第{p}节 重复 {cnt} 次",
-                event_id=eid,
+                message=f"INV-3 同事件同格重复: {eid_key} 周{d}第{p}节 重复 {cnt} 次",
+                event_id=eid_key,
                 day=d,
                 period=p,
             )
 
     # Quota conservation: placed + unplaced == weekly_count
-    missing_by_event: Counter[str] = Counter()
+    missing_by_event: Counter[EventId] = Counter()
     for u in unplaced:
-        eid = u.event_id if hasattr(u, "event_id") else u["event_id"]
-        miss = u.missing if hasattr(u, "missing") else u["missing"]
+        eid = u.event_id
         if eid not in events_by_id:
             _hard(
                 rep,
@@ -209,7 +214,7 @@ def verify_schedule(
                 event_id=eid,
             )
             continue
-        missing_by_event[eid] += int(miss)
+        missing_by_event[eid] += int(u.missing)
 
     for ev in events:
         total = placed_by_event[ev.id] + missing_by_event[ev.id]
@@ -224,7 +229,7 @@ def verify_schedule(
                 event_id=ev.id,
             )
 
-    by_event: dict[str, list[Placement]] = defaultdict(list)
+    by_event: dict[EventId, list[Placement]] = defaultdict(list)
     for pl in placements:
         by_event[pl.event_id].append(pl)
 
@@ -309,7 +314,7 @@ def verify_schedule(
 
 def _check_availability(
     rule: AvailabilityRule,
-    events_by_id: dict[str, Event],
+    events_by_id: dict[EventId, Event],
     placements: list[Placement],
     settings: Settings,
     rep: _Collector,
@@ -348,7 +353,7 @@ def _check_availability(
 def _check_pin(
     rule: PinRule,
     events: list[Event],
-    by_event: dict[str, list[Placement]],
+    by_event: dict[EventId, list[Placement]],
     rep: _Collector,
 ) -> None:
     for ev in events:
@@ -389,7 +394,7 @@ def _check_pin(
 def _check_cardinality(
     rule: CardinalityRule,
     events: list[Event],
-    events_by_id: dict[str, Event],
+    events_by_id: dict[EventId, Event],
     placements: list[Placement],
     settings: Settings,
     rep: _Collector,
@@ -417,27 +422,27 @@ def _check_cardinality(
 
     counts: dict[tuple[str, int | None], int] = defaultdict(int)
     for pl in placements:
-        ev = events_by_id.get(pl.event_id)
-        if ev is None or not rule.selector.matches(ev):
+        pl_ev = events_by_id.get(pl.event_id)
+        if pl_ev is None or not rule.selector.matches(pl_ev):
             continue
         if (pl.day, pl.period) not in allowed_slots:
             continue
         wkey: int | None = pl.day if rule.window == "day" else None
         if rule.group_by == "event":
-            counts[(ev.id, wkey)] += 1
+            counts[(pl_ev.id, wkey)] += 1
         elif rule.group_by == "teacher":
-            for tid in ev.teacher_ids:
-                if tid in group_keys:
-                    counts[(tid, wkey)] += 1
+            for t_id in pl_ev.teacher_ids:
+                if t_id in group_keys:
+                    counts[(t_id, wkey)] += 1
         elif rule.group_by == "class":
-            for cid in ev.class_ids:
-                if cid in group_keys:
-                    counts[(cid, wkey)] += 1
+            for c_id in pl_ev.class_ids:
+                if c_id in group_keys:
+                    counts[(c_id, wkey)] += 1
         else:
             counts[("__all__", wkey)] += 1
 
     active_days = sorted({d for d, _p in allowed_slots})
-    windows: list[int | None] = active_days if rule.window == "day" else [None]
+    windows: list[int | None] = list(active_days) if rule.window == "day" else [None]
     for gkey in sorted(group_keys):
         for wkey in windows:
             n = counts.get((gkey, wkey), 0)
@@ -490,7 +495,7 @@ def _check_cardinality(
 
 def _check_resource_capacity(
     rule: ResourceCapacityRule,
-    events_by_id: dict[str, Event],
+    events_by_id: dict[EventId, Event],
     placements: list[Placement],
     settings: Settings,
     rep: _Collector,
@@ -534,7 +539,7 @@ def _check_resource_capacity(
 
 
 def _periods_by_day(
-    ev: Event, by_event: dict[str, list[Placement]]
+    ev: Event, by_event: dict[EventId, list[Placement]]
 ) -> dict[int, list[int]]:
     by_day: dict[int, list[int]] = defaultdict(list)
     for pl in by_event.get(ev.id, ()):
@@ -545,9 +550,9 @@ def _periods_by_day(
 def _check_sequence(
     rule: SequenceRule,
     events: list[Event],
-    events_by_id: dict[str, Event],
+    events_by_id: dict[EventId, Event],
     placements: list[Placement],
-    by_event: dict[str, list[Placement]],
+    by_event: dict[EventId, list[Placement]],
     settings: Settings,
     rep: _Collector,
 ) -> None:
@@ -636,14 +641,14 @@ def _check_sequence(
             return
         slot_sets: list[set[tuple[int, int]]] = []
         for gsel in rule.groups:
-            slots: set[tuple[int, int]] = set()
+            group_slots: set[tuple[int, int]] = set()
             for pl in placements:
-                ev = events_by_id.get(pl.event_id)
-                if ev is None or not gsel.matches(ev):
+                pl_ev = events_by_id.get(pl.event_id)
+                if pl_ev is None or not gsel.matches(pl_ev):
                     continue
                 if (pl.day, pl.period) in allowed:
-                    slots.add((pl.day, pl.period))
-            slot_sets.append(slots)
+                    group_slots.add((pl.day, pl.period))
+            slot_sets.append(group_slots)
         base = slot_sets[0]
         for idx, other in enumerate(slot_sets[1:], 1):
             sym_diff = base ^ other
@@ -678,15 +683,15 @@ def _check_sequence(
         a_slots: dict[str, set[tuple[int, int]]] = defaultdict(set)
         b_slots: dict[str, set[tuple[int, int]]] = defaultdict(set)
         for pl in placements:
-            ev = events_by_id.get(pl.event_id)
-            if ev is None or (pl.day, pl.period) not in allowed:
+            pl_ev = events_by_id.get(pl.event_id)
+            if pl_ev is None or (pl.day, pl.period) not in allowed:
                 continue
-            if sel_a.matches(ev):
-                for cid in ev.class_ids:
-                    a_slots[cid].add((pl.day, pl.period))
-            if sel_b.matches(ev):
-                for cid in ev.class_ids:
-                    b_slots[cid].add((pl.day, pl.period))
+            if sel_a.matches(pl_ev):
+                for c_id in pl_ev.class_ids:
+                    a_slots[c_id].add((pl.day, pl.period))
+            if sel_b.matches(pl_ev):
+                for c_id in pl_ev.class_ids:
+                    b_slots[c_id].add((pl.day, pl.period))
         hits = 0
         for cid, slots_a in a_slots.items():
             slots_b = b_slots.get(cid, set())
@@ -755,15 +760,17 @@ def _run_self_test() -> int:
         demands: dict[str, int] | None = None,
     ) -> Event:
         return Event(
-            id=eid,
-            course_id=f"co_{short}",
+            id=EventId(eid),
+            course_id=CourseId(f"co_{short}"),
             course_name=f"七年级·{short}",
             course_short=short,
             grade="七年级",
-            class_ids=class_ids,
-            teacher_ids=teacher_ids,
+            class_ids=tuple(ClassId(x) for x in class_ids),
+            teacher_ids=tuple(TeacherId(x) for x in teacher_ids),
             weekly_count=weekly,
-            resource_demands=demands or {},
+            resource_demands={
+                ResourcePoolId(k): v for k, v in (demands or {}).items()
+            },
         )
 
     def pl(
@@ -814,7 +821,7 @@ def _run_self_test() -> int:
     )
     pe_other = ev("c3__pe", "体育", ("c3",), ("t_pe2",), demands={"playground": 1})
     cap_rule = ResourceCapacityRule(
-        id="playground_k2",
+        id=RuleId("playground_k2"),
         capacity=2,
         demand_mode="class_count",
     )
@@ -839,7 +846,9 @@ def _run_self_test() -> int:
 
     # 4. Broken consecutive block sequence is caught
     physics = ev("c8__physics", "物理", ("c8",), ("t_phy",), weekly=3)
-    block_rule = SequenceRule(id="block_phys", mode="block", size=2, min_blocks=1)
+    block_rule = SequenceRule(
+        id=RuleId("block_phys"), mode="block", size=2, min_blocks=1
+    )
     rep = verify_schedule(
         [physics],
         [block_rule],
@@ -861,7 +870,7 @@ def _run_self_test() -> int:
 
     # 5. Soft constraint violations are counted (not silently dropped)
     soft_rule = AvailabilityRule(
-        id="soft_no_mon_p1",
+        id=RuleId("soft_no_mon_p1"),
         selector=EventSelector(course_shorts=("数学",)),
         slots=SlotSelector(days=(1,), periods=(1,)),
         hard=False,

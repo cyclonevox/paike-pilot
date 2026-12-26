@@ -20,6 +20,7 @@ from __future__ import annotations
 import time
 from collections import defaultdict
 from dataclasses import dataclass
+from typing import Literal
 
 from ortools.sat.python import cp_model
 
@@ -29,6 +30,7 @@ from ..domain.models import (
     CustomRuleHook,
     CustomRuleSpec,
     Event,
+    EventId,
     Placement,
     ScheduleDiff,
     Settings,
@@ -572,7 +574,8 @@ def _add_sequence(
                         ct.OnlyEnforceIf(enforce_lit)
                 else:
                     if a is None:
-                        objective_terms.append(b * rule.weight)
+                        if b is not None:
+                            objective_terms.append(b * rule.weight)
                     elif b is None:
                         objective_terms.append(a * rule.weight)
                     else:
@@ -590,29 +593,29 @@ def _add_sequence(
         if len(rule.groups) != 2:
             return
         sel_a, sel_b = rule.groups
-        allowed = rule.slots.expand(settings)
+        allowed_slots = rule.slots.expand(settings)
         a_by_class: dict[str, list[Event]] = defaultdict(list)
         b_by_class: dict[str, list[Event]] = defaultdict(list)
         for ev in events:
             if sel_a.matches(ev):
-                for cid in ev.class_ids:
-                    a_by_class[cid].append(ev)
+                for class_ref in ev.class_ids:
+                    a_by_class[class_ref].append(ev)
             if sel_b.matches(ev):
-                for cid in ev.class_ids:
-                    b_by_class[cid].append(ev)
-        for cid in sorted(set(a_by_class) & set(b_by_class)):
+                for class_ref in ev.class_ids:
+                    b_by_class[class_ref].append(ev)
+        for class_key in sorted(set(a_by_class) & set(b_by_class)):
             for d in range(1, days + 1):
                 for p in range(1, periods):
-                    if (d, p) not in allowed or (d, p + 1) not in allowed:
+                    if (d, p) not in allowed_slots or (d, p + 1) not in allowed_slots:
                         continue
-                    expr_a = sum(occ[(ev.id, d, p)] for ev in a_by_class[cid])
-                    expr_b = sum(occ[(ev.id, d, p + 1)] for ev in b_by_class[cid])
+                    expr_a = sum(occ[(ev.id, d, p)] for ev in a_by_class[class_key])
+                    expr_b = sum(occ[(ev.id, d, p + 1)] for ev in b_by_class[class_key])
                     if rule.hard:
                         ct = model.Add(expr_a + expr_b <= 1)
                         if enforce_lit is not None:
                             ct.OnlyEnforceIf(enforce_lit)
                     else:
-                        sl = model.NewBoolVar(f"nf_sl_{rule.id}_{cid}_{d}_{p}")
+                        sl = model.NewBoolVar(f"nf_sl_{rule.id}_{class_key}_{d}_{p}")
                         model.Add(expr_a + expr_b <= 1 + sl)
                         objective_terms.append(sl * rule.weight)
         return
@@ -624,7 +627,7 @@ def _add_sequence(
 def _soft_cardinality_violations(
     rule: CardinalityRule,
     events: list[Event],
-    events_by_id: dict[str, Event],
+    events_by_id: dict[EventId, Event],
     placements: list[Placement],
     settings: Settings,
 ) -> int:
@@ -650,27 +653,27 @@ def _soft_cardinality_violations(
 
     counts: dict[tuple[str, int | None], int] = defaultdict(int)
     for pl in placements:
-        ev = events_by_id.get(pl.event_id)
-        if ev is None or not rule.selector.matches(ev):
+        pl_ev = events_by_id.get(pl.event_id)
+        if pl_ev is None or not rule.selector.matches(pl_ev):
             continue
         if (pl.day, pl.period) not in allowed_slots:
             continue
         wkey: int | None = pl.day if rule.window == "day" else None
         if rule.group_by == "event":
-            counts[(ev.id, wkey)] += 1
+            counts[(pl_ev.id, wkey)] += 1
         elif rule.group_by == "teacher":
-            for tid in ev.teacher_ids:
-                if tid in group_keys:
-                    counts[(tid, wkey)] += 1
+            for t_id in pl_ev.teacher_ids:
+                if t_id in group_keys:
+                    counts[(t_id, wkey)] += 1
         elif rule.group_by == "class":
-            for cid in ev.class_ids:
-                if cid in group_keys:
-                    counts[(cid, wkey)] += 1
+            for c_id in pl_ev.class_ids:
+                if c_id in group_keys:
+                    counts[(c_id, wkey)] += 1
         else:
             counts[("__all__", wkey)] += 1
 
     active_days = sorted({d for d, _p in allowed_slots})
-    windows: list[int | None] = active_days if rule.window == "day" else [None]
+    windows: list[int | None] = list(active_days) if rule.window == "day" else [None]
     violations = 0
     for gkey in group_keys:
         for wkey in windows:
@@ -685,9 +688,9 @@ def _soft_cardinality_violations(
 def _soft_sequence_violations(
     rule: SequenceRule,
     events: list[Event],
-    events_by_id: dict[str, Event],
+    events_by_id: dict[EventId, Event],
     placements: list[Placement],
-    by_event: dict[str, list[Placement]],
+    by_event: dict[EventId, list[Placement]],
     settings: Settings,
 ) -> int:
     if rule.mode == "block":
@@ -722,10 +725,10 @@ def _soft_sequence_violations(
         for ev in events:
             if not rule.selector.matches(ev):
                 continue
-            by_day: dict[int, list[int]] = defaultdict(list)
+            iso_by_day: dict[int, list[int]] = defaultdict(list)
             for pl in by_event.get(ev.id, ()):
-                by_day[pl.day].append(pl.period)
-            for _d, ps in by_day.items():
+                iso_by_day[pl.day].append(pl.period)
+            for _d, ps in iso_by_day.items():
                 ps_sorted = sorted(ps)
                 for a, b in zip(ps_sorted, ps_sorted[1:]):
                     if b - a == 1:
@@ -738,14 +741,14 @@ def _soft_sequence_violations(
         allowed = rule.slots.expand(settings)
         slot_sets: list[set[tuple[int, int]]] = []
         for gsel in rule.groups:
-            slots: set[tuple[int, int]] = set()
+            group_slots: set[tuple[int, int]] = set()
             for pl in placements:
-                ev = events_by_id.get(pl.event_id)
-                if ev is None or not gsel.matches(ev):
+                pl_ev = events_by_id.get(pl.event_id)
+                if pl_ev is None or not gsel.matches(pl_ev):
                     continue
                 if (pl.day, pl.period) in allowed:
-                    slots.add((pl.day, pl.period))
-            slot_sets.append(slots)
+                    group_slots.add((pl.day, pl.period))
+            slot_sets.append(group_slots)
         base = slot_sets[0]
         return sum(len(base ^ other) for other in slot_sets[1:])
 
@@ -757,18 +760,18 @@ def _soft_sequence_violations(
         a_slots: dict[str, set[tuple[int, int]]] = defaultdict(set)
         b_slots: dict[str, set[tuple[int, int]]] = defaultdict(set)
         for pl in placements:
-            ev = events_by_id.get(pl.event_id)
-            if ev is None or (pl.day, pl.period) not in allowed:
+            pl_ev = events_by_id.get(pl.event_id)
+            if pl_ev is None or (pl.day, pl.period) not in allowed:
                 continue
-            if sel_a.matches(ev):
-                for cid in ev.class_ids:
-                    a_slots[cid].add((pl.day, pl.period))
-            if sel_b.matches(ev):
-                for cid in ev.class_ids:
-                    b_slots[cid].add((pl.day, pl.period))
+            if sel_a.matches(pl_ev):
+                for class_ref in pl_ev.class_ids:
+                    a_slots[class_ref].add((pl.day, pl.period))
+            if sel_b.matches(pl_ev):
+                for class_ref in pl_ev.class_ids:
+                    b_slots[class_ref].add((pl.day, pl.period))
         hits = 0
-        for cid, slots_a in a_slots.items():
-            slots_b = b_slots.get(cid, set())
+        for class_key, slots_a in a_slots.items():
+            slots_b = b_slots.get(class_key, set())
             for d, p in slots_a:
                 if (d, p + 1) in slots_b:
                     hits += 1
@@ -785,7 +788,7 @@ def _compute_soft_penalties(
 ) -> tuple[list[SoftPenaltyItem], int]:
     """Recompute soft penalties exactly from the extracted placements."""
     events_by_id = {ev.id: ev for ev in events}
-    by_event: dict[str, list[Placement]] = defaultdict(list)
+    by_event: dict[EventId, list[Placement]] = defaultdict(list)
     for pl in placements:
         by_event[pl.event_id].append(pl)
 
@@ -1069,7 +1072,12 @@ def _solve_pass(
         events, active_rules, placements, settings
     )
 
-    result_status = "PARTIAL" if unplaced else status_name
+    if unplaced:
+        result_status: Literal["OPTIMAL", "FEASIBLE", "PARTIAL"] = "PARTIAL"
+    elif status_name == "OPTIMAL":
+        result_status = "OPTIMAL"
+    else:
+        result_status = "FEASIBLE"
     diff = None
     if base_placements is not None:
         delta = (

@@ -16,14 +16,22 @@ from ..domain import (
     LLMTransport,
     Proposal,
     QueryPort,
+    RunId,
+    SessionId,
     SolverPort,
     ToolDefinition,
     VerifierPort,
 )
+from .guardrails import (
+    audit_proposal_warnings,
+    forced_dry_run_required,
+    fuzzy_preference_guardrail,
+    store_dry_run_cache,
+    verifier_failure_feedback,
+)
 from .prompts import SYSTEM_PROMPT
 from .tools import (
     ToolExecutor,
-    audit_proposal_warnings,
     mutation_fingerprint,
     normalize_mutations,
 )
@@ -60,7 +68,7 @@ class AgentRuntime:
 
     # ---- Public API ----
 
-    def handle_message(self, session_id: str, user_message: str) -> AgentTurnResponse:
+    def handle_message(self, session_id: SessionId, user_message: str) -> AgentTurnResponse:
         session = self.query_port.get_session(session_id)
         if session is None:
             session = AgentSessionRecord(
@@ -86,7 +94,7 @@ class AgentRuntime:
         history: _MessageList = [dict(message) for message in session.messages]
         history.append({"role": "user", "content": user_message})
         trace: list[dict[str, Any]] = []
-        dry_run_cache: dict[str, tuple[DryRunReport, str | None]] = {}
+        dry_run_cache: dict[str, tuple[DryRunReport, RunId | None]] = {}
 
         for step in range(1, self.max_steps + 1):
             llm_messages = [{"role": "system", "content": SYSTEM_PROMPT}, *history]
@@ -201,6 +209,7 @@ class AgentRuntime:
                         calls=calls,
                         call_index=index,
                         step=step,
+                        user_message=user_message,
                         arguments=arguments,
                     )
                     if terminal is not None:
@@ -218,9 +227,12 @@ class AgentRuntime:
                         parsed = normalize_mutations(
                             raw_mutations if raw_mutations is not None else []
                         )
-                        dry_run_cache[mutation_fingerprint(parsed)] = (
+                        store_dry_run_cache(
+                            dry_run_cache,
+                            parsed,
                             report,
                             outcome.get("base_run_id"),
+                            mutation_fingerprint(parsed),
                         )
                     except (DomainError, KeyError, ValueError):
                         pass
@@ -250,7 +262,7 @@ class AgentRuntime:
             tool_trace=trace,
         )
 
-    def approve(self, session_id: str) -> ApprovalResult:
+    def approve(self, session_id: SessionId) -> ApprovalResult:
         session = self.query_port.get_session(session_id)
         if (
             session is None
@@ -281,7 +293,7 @@ class AgentRuntime:
                 summary=f"应用变更失败，提案仍保留待审批：{exc}",
             )
 
-        run_id: str | None = None
+        run_id: RunId | None = None
         diff = None
         if proposal.auto_run_schedule:
             try:
@@ -311,7 +323,7 @@ class AgentRuntime:
             diff=diff,
         )
 
-    def reject(self, session_id: str, reason: str = "") -> AgentTurnResponse:
+    def reject(self, session_id: SessionId, reason: str = "") -> AgentTurnResponse:
         session = self.query_port.get_session(session_id)
         clean_reason = (reason or "").strip()
         if session is None or session.pending_proposal is None:
@@ -405,13 +417,14 @@ class AgentRuntime:
         self,
         *,
         session: AgentSessionRecord,
-        session_id: str,
+        session_id: SessionId,
         history: _MessageList,
         trace: list[dict[str, Any]],
-        dry_run_cache: dict[str, tuple[DryRunReport, str | None]],
+        dry_run_cache: dict[str, tuple[DryRunReport, RunId | None]],
         calls: list[_ToolCallTuple],
         call_index: int,
         step: int,
+        user_message: str,
         arguments: dict[str, Any],
     ) -> AgentTurnResponse | None:
         call_id, name, _ = calls[call_index]
@@ -429,9 +442,22 @@ class AgentRuntime:
             })
             return None
 
+        guard_error = fuzzy_preference_guardrail(user_message, request.mutations)
+        if guard_error is not None:
+            guard_outcome = {"ok": False, "error": guard_error.to_dict()}
+            history.append(self._tool_message(call_id, name, guard_outcome))
+            trace.append({
+                "step": step,
+                "name": name,
+                "arguments": arguments,
+                "ok": False,
+                "error": guard_outcome["error"],
+            })
+            return None
+
         fingerprint = mutation_fingerprint(request.mutations)
         cached = dry_run_cache.get(fingerprint)
-        auto_dry_run = cached is None
+        auto_dry_run = forced_dry_run_required(cached)
         if cached is None:
             forced_args = {
                 "candidate_mutations": [
@@ -468,27 +494,23 @@ class AgentRuntime:
                 })
                 return None
             report = DryRunReport.model_validate(forced_outcome["report"])
-            cached = (report, forced_outcome.get("base_run_id"))
-            dry_run_cache[fingerprint] = cached
+            base_run_raw = forced_outcome.get("base_run_id")
+            base_run_typed: RunId | None = (
+                RunId(str(base_run_raw)) if base_run_raw else None
+            )
+            store_dry_run_cache(
+                dry_run_cache,
+                request.mutations,
+                report,
+                base_run_typed,
+                fingerprint,
+            )
+            cached = (report, base_run_typed)
 
         report, base_run_id = cached
-        if not report.verifier_passed:
-            violations = [
-                violation.model_dump(mode="json")
-                for violation in report.verifier_violations
-            ]
-            verifier_outcome = {
-                "ok": False,
-                "error": {
-                    "code": "VERIFIER_FAILED",
-                    "detail": (
-                        "沙箱独立校验未通过，提案已被拦截；"
-                        "请根据违例修正 mutations 后重新试算并提交。"
-                    ),
-                },
-                "verifier_violations": violations,
-                "auto_dry_run": auto_dry_run,
-            }
+        verifier_feedback = verifier_failure_feedback(report)
+        if verifier_feedback is not None:
+            verifier_outcome = {**verifier_feedback, "auto_dry_run": auto_dry_run}
             history.append(self._tool_message(call_id, name, verifier_outcome))
             trace.append({
                 "step": step,

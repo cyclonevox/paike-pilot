@@ -4,7 +4,7 @@ from __future__ import annotations
 import sqlite3
 from typing import Any
 
-from ..domain.models import DomainError, Settings
+from ..domain.models import DomainError, RuleId, Settings
 from ..domain.presets import build_default_school_presets
 from ..domain.rules import Rule, dump_rule, dump_rule_json, parse_rule
 from ..infra import fetch_all, fetch_one
@@ -37,22 +37,23 @@ def upsert_rule(conn: sqlite3.Connection, rule: Rule | dict[str, Any] | str) -> 
         ),
     )
     row = fetch_one(conn, "SELECT * FROM rules WHERE id = ?", (parsed.id,))
+    assert row is not None
     return rule_from_row(row)
 
 
-def get_rule(conn: sqlite3.Connection, rule_id: str) -> Rule:
+def get_rule(conn: sqlite3.Connection, rule_id: RuleId) -> Rule:
     row = fetch_one(conn, "SELECT * FROM rules WHERE id = ?", (rule_id,))
     if row is None:
         raise DomainError("RULE_NOT_FOUND", f"规则不存在：{rule_id}", {"id": rule_id})
     return rule_from_row(row)
 
 
-def delete_rule(conn: sqlite3.Connection, rule_id: str) -> None:
+def delete_rule(conn: sqlite3.Connection, rule_id: RuleId) -> None:
     get_rule(conn, rule_id)
     conn.execute("DELETE FROM rules WHERE id = ?", (rule_id,))
 
 
-def toggle_rule(conn: sqlite3.Connection, rule_id: str, *, enabled: bool) -> Rule:
+def toggle_rule(conn: sqlite3.Connection, rule_id: RuleId, *, enabled: bool) -> Rule:
     rule = get_rule(conn, rule_id)
     updated = rule.model_copy(update={"enabled": bool(enabled)})
     conn.execute(

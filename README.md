@@ -30,14 +30,21 @@ LLM 凭据零配置优先复用本机 OpenCode（Zen/Go）凭据，也可在 `se
 ## 质量保证
 
 ```bash
-make lint          # ruff check server evals
+make lint          # ruff + mypy + scripts/arch_lint.py(含 --self-test)
 make test          # pytest server/tests/v2
 make eval          # 三档离线评测 A/B/C
 make acceptance    # 一键离线验收
 make eval-live     # Tier C 真模型联测（可选）
 ```
 
-CI（GitHub Actions，Python 3.12）：ruff、pytest v2、verifier 自检、三档离线评测、Docker 镜像构建。
+CI（GitHub Actions，Python 3.12）：ruff、mypy、arch_lint、pytest v2、verifier 自检、三档离线评测、Docker 镜像构建。
+
+## 防跑偏：倒三角信任金字塔（Inverse Trust Pyramid）
+- **Layer 1 最宽**：语义 ID 品牌类型、Pydantic 状态机不变量、`agent/guardrails.py` 代码级护栏（模糊偏好硬写直接拦截）。
+- **Layer 2 次宽**：`mypy` + `ruff` + `scripts/arch_lint.py` 8 条架构铁律 + 独立校验 + 三档 Eval。
+- **Layer 3 极薄**：Prompt ≤45 行/1500 字符，AGENTS.md ≤75 行，不重复工具 schema。
+- **Layer 4 人工审批**：只看业务 Diff 与结构化告警。
+- **Encode Lessons in Structure**：同一问题提醒第二次，必须下沉成代码门禁/强类型/单测，禁止堆文字规则。
 
 ## 目录结构
 
@@ -51,10 +58,11 @@ paike-pilot/
 │   ├── commands/    # CQRS 写侧（含校验门禁落库、版本回滚）
 │   ├── queries/     # CQRS 读侧
 │   ├── io/          # 精简 Excel 导入导出
-│   ├── agent/       # ReAct 运行时、6 工具、HITL、LLM transport、评测适配器
+│   ├── agent/       # ReAct 运行时、6 工具、HITL、guardrails.py、LLM transport
 │   └── api/         # 薄 FastAPI /api/v2 路由装配
-├── server/tests/v2/ # 全部离线单元/集成/HTTP e2e 测试
-├── evals/           # Tier A/B/C 三档评测与一键验收脚本
+├── server/tests/v2/ # 全部离线单元/集成/HTTP e2e/倒三角防退化测试
+├── scripts/         # arch_lint.py（架构边界 + 倒三角预算 AST 门禁）
+├── evals/           # Tier A/B/C 三档评测、agent_adapter 与一键验收脚本
 ├── docs/            # ARCHITECTURE / ACCEPTANCE / LLM / DEPLOY
 ├── docker/server/   # API 镜像
 └── .github/         # CI

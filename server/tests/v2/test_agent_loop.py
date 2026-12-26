@@ -1906,7 +1906,8 @@ def test_scripted_llm_transport_supports_script_variants_and_records_calls():
 
 def test_system_prompt_has_redlines_and_stays_compact():
     line_count = len(SYSTEM_PROMPT.splitlines())
-    assert 60 <= line_count <= 90
+    assert line_count <= 45
+    assert len(SYSTEM_PROMPT) <= 1500
     for phrase in (
         "hard=False",
         "dry_run_solve",

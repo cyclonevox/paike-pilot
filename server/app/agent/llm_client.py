@@ -288,14 +288,14 @@ class OpenAICompatibleTransport:
         if not isinstance(choices, list) or not choices:
             raise LLMClientError("大模型返回格式异常（缺少 choices）")
         first = choices[0] if isinstance(choices[0], dict) else {}
-        message = first.get("message") if isinstance(first.get("message"), dict) else {}
+        raw_message = first.get("message")
+        message: dict[str, Any] = raw_message if isinstance(raw_message, dict) else {}
         tool_calls: list[ToolCallRequest] = []
         for index, raw_call in enumerate(message.get("tool_calls") or []):
             if not isinstance(raw_call, dict):
                 continue
-            function = raw_call.get("function") if isinstance(
-                raw_call.get("function"), dict
-            ) else {}
+            raw_function = raw_call.get("function")
+            function: dict[str, Any] = raw_function if isinstance(raw_function, dict) else {}
             name = str(function.get("name") or raw_call.get("name") or "").strip()
             if not name:
                 continue

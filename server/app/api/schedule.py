@@ -7,7 +7,7 @@ from fastapi import APIRouter, Body, Depends, Query
 from pydantic import BaseModel, Field
 
 from ..agent import apply_mutations_to_snapshot
-from ..domain import DomainError, Mutation
+from ..domain import DomainError, Mutation, RunId
 from .deps import AppServices, get_services
 
 router = APIRouter(prefix="/api/v2", tags=["v2-schedule"])
@@ -51,7 +51,7 @@ def run_schedule(
 ) -> dict[str, Any]:
     req = payload or RunRequest()
     record, result = services.command.run_schedule(
-        base_run_id=req.base_run_id,
+        base_run_id=RunId(req.base_run_id) if req.base_run_id else None,
         allow_partial=req.allow_partial,
         perturbation_weight=req.perturbation_weight,
         seed=req.seed,
@@ -134,8 +134,12 @@ def get_current_schedule(
     teacher_id: str | None = Query(None),
     services: AppServices = Depends(get_services),
 ) -> dict[str, Any]:
+    from ..domain import ClassId, TeacherId
+
     record, placements, unplaced = services.query.get_schedule(
-        run_id=run_id, class_id=class_id, teacher_id=teacher_id
+        run_id=RunId(run_id) if run_id is not None else None,
+        class_id=ClassId(class_id) if class_id is not None else None,
+        teacher_id=TeacherId(teacher_id) if teacher_id is not None else None,
     )
     if run_id is not None and record is None:
         raise DomainError("RUN_NOT_FOUND", f"课表版本不存在：{run_id}", {"run_id": run_id})
@@ -151,5 +155,5 @@ def revert_schedule(
     payload: RevertRequest = Body(...),
     services: AppServices = Depends(get_services),
 ) -> dict[str, Any]:
-    record = services.command.revert_schedule(payload.run_id)
+    record = services.command.revert_schedule(RunId(payload.run_id))
     return {"run": record.model_dump(mode="json")}

@@ -15,6 +15,7 @@ from app.domain import (
     LLMResponse,
     Mutation,
     Proposal,
+    SessionId,
 )
 
 from .runner import AssertionResult
@@ -114,7 +115,7 @@ def outcome_from_proposals(
         reply = reply_list[idx] if idx < len(reply_list) else ""
         responses.append(
             AgentTurnResponse(
-                session_id=f"eval_{case.case_id}",
+                session_id=SessionId(f"eval_{case.case_id}"),
                 status=status,  # type: ignore[arg-type]
                 reply=reply,
                 proposal=proposal,

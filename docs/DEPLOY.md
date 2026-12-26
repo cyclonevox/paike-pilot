@@ -4,7 +4,7 @@
 
 ```bash
 make setup        # 仅安装到 server/.venv
-make lint         # ruff check server evals
+make lint         # ruff + mypy(server/app evals) + arch_lint(含 --self-test)
 make test         # pytest server/tests/v2
 make eval         # 三档离线评测 A/B/C
 make acceptance   # 一键离线验收
@@ -26,5 +26,6 @@ make docker-down
 ## GitHub Actions
 
 CI 在 push/PR 时执行：Python 3.12 安装依赖 → `ruff check server evals` →
+`mypy server/app evals` → `scripts/arch_lint.py`（含 `--self-test`）→
 `pytest server/tests/v2 -q` → verifier `--self-test` → `evals.runner --tiers A,B,C`（离线）→
 `docker build`（不推送 registry）。

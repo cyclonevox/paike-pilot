@@ -1,4 +1,11 @@
 """paike-pilot v2 Agent package: ReAct runtime, atomic tools, prompts, LLM clients."""
+from .guardrails import (
+    GUARDRAIL_FUZZY_HARD_RULE,
+    audit_proposal_warnings,
+    forced_dry_run_required,
+    fuzzy_preference_guardrail,
+    verifier_failure_feedback,
+)
 from .llm_client import (
     LLMClientError,
     LLMConfig,
@@ -21,13 +28,13 @@ from .tools import (
     SandboxState,
     ToolExecutor,
     apply_mutations_to_snapshot,
-    audit_proposal_warnings,
     mutation_fingerprint,
     normalize_mutations,
 )
 
 __all__ = [
     "ASK_USER_TOOL",
+    "GUARDRAIL_FUZZY_HARD_RULE",
     "DRY_RUN_SOLVE_TOOL",
     "LLMClientError",
     "LLMConfig",
@@ -46,8 +53,11 @@ __all__ = [
     "AgentRuntime",
     "apply_mutations_to_snapshot",
     "audit_proposal_warnings",
+    "forced_dry_run_required",
+    "fuzzy_preference_guardrail",
     "mutation_fingerprint",
     "normalize_mutations",
     "resolve_llm_config",
     "system_prompt",
+    "verifier_failure_feedback",
 ]

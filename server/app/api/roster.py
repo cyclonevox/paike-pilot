@@ -6,7 +6,20 @@ from typing import Any
 from fastapi import APIRouter, Body, Depends, Query
 from pydantic import BaseModel, ValidationError
 
-from ..domain import ClassGroup, Course, DomainError, Event, ResourcePool, Settings, Teacher
+from ..domain import (
+    ClassGroup,
+    ClassId,
+    Course,
+    CourseId,
+    DomainError,
+    Event,
+    EventId,
+    ResourcePool,
+    ResourcePoolId,
+    Settings,
+    Teacher,
+    TeacherId,
+)
 from .deps import AppServices, get_services
 
 router = APIRouter(prefix="/api/v2", tags=["v2-roster"])
@@ -86,7 +99,7 @@ def update_teacher(
 def delete_teacher(
     teacher_id: str, services: AppServices = Depends(get_services)
 ) -> dict[str, Any]:
-    services.command.delete_teacher(teacher_id)
+    services.command.delete_teacher(TeacherId(teacher_id))
     return {"ok": True, "id": teacher_id}
 
 
@@ -129,7 +142,7 @@ def update_class(
 def delete_class(
     class_id: str, services: AppServices = Depends(get_services)
 ) -> dict[str, Any]:
-    services.command.delete_class(class_id)
+    services.command.delete_class(ClassId(class_id))
     return {"ok": True, "id": class_id}
 
 
@@ -172,7 +185,7 @@ def update_course(
 def delete_course(
     course_id: str, services: AppServices = Depends(get_services)
 ) -> dict[str, Any]:
-    services.command.delete_course(course_id)
+    services.command.delete_course(CourseId(course_id))
     return {"ok": True, "id": course_id}
 
 
@@ -217,7 +230,7 @@ def update_resource(
 def delete_resource(
     pool_id: str, services: AppServices = Depends(get_services)
 ) -> dict[str, Any]:
-    services.command.delete_resource_pool(pool_id)
+    services.command.delete_resource_pool(ResourcePoolId(pool_id))
     return {"ok": True, "id": pool_id}
 
 
@@ -234,8 +247,8 @@ def list_events(
 ) -> list[dict[str, Any]]:
     events = services.query.list_events(
         grade=grade,
-        class_id=class_id,
-        teacher_id=teacher_id,
+        class_id=ClassId(class_id) if class_id is not None else None,
+        teacher_id=TeacherId(teacher_id) if teacher_id is not None else None,
         course_short=course_short,
     )
     return [e.model_dump(mode="json") for e in events]
@@ -270,7 +283,7 @@ def update_event(
 def delete_event(
     event_id: str, services: AppServices = Depends(get_services)
 ) -> dict[str, Any]:
-    services.command.delete_event(event_id)
+    services.command.delete_event(EventId(event_id))
     return {"ok": True, "id": event_id}
 
 

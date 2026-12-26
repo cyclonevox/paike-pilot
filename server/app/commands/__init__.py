@@ -8,13 +8,20 @@ from pydantic import ValidationError
 
 from ..domain.models import (
     ClassGroup,
+    ClassId,
     Course,
+    CourseId,
     DomainError,
     Event,
+    EventId,
     ResourcePool,
+    ResourcePoolId,
+    RuleId,
+    RunId,
     Settings,
     SolveResult,
     Teacher,
+    TeacherId,
 )
 from ..domain.ports import (
     AgentSessionRecord,
@@ -31,9 +38,15 @@ from . import rules as rule_ops
 from .schedule import ScheduleCommands
 
 
-def _invalid_payload(op: str, errors: list[dict[str, Any]]) -> DomainError:
-    msg = errors[0].get("msg", "参数无效") if errors else "参数无效"
-    return DomainError("INVALID_PAYLOAD", f"{op} 参数校验失败：{msg}", {"errors": errors})
+def _invalid_payload(op: str, errors: Any) -> DomainError:
+    error_list = list(errors) if errors else []
+    first = error_list[0] if error_list else {}
+    msg = first.get("msg", "参数无效") if isinstance(first, dict) else "参数无效"
+    return DomainError(
+        "INVALID_PAYLOAD",
+        f"{op} 参数校验失败：{msg}",
+        {"errors": error_list},
+    )
 
 
 def _payload_get(op: str, payload: dict[str, Any], *keys: str) -> Any:
@@ -47,7 +60,7 @@ def _payload_get(op: str, payload: dict[str, Any], *keys: str) -> Any:
     )
 
 
-def _parse_model(op: str, cls: type, payload: dict[str, Any]) -> Any:
+def _parse_model(op: str, cls: Any, payload: dict[str, Any]) -> Any:
     try:
         return cls.model_validate(payload)
     except ValidationError as exc:
@@ -78,7 +91,7 @@ class SQLiteCommandService:
         with connect_v2(self.db_path) as conn:
             return roster.upsert_teacher(conn, teacher)
 
-    def delete_teacher(self, teacher_id: str) -> None:
+    def delete_teacher(self, teacher_id: TeacherId) -> None:
         with connect_v2(self.db_path) as conn:
             roster.delete_teacher(conn, teacher_id)
 
@@ -86,7 +99,7 @@ class SQLiteCommandService:
         with connect_v2(self.db_path) as conn:
             return roster.upsert_class(conn, cls)
 
-    def delete_class(self, class_id: str) -> None:
+    def delete_class(self, class_id: ClassId) -> None:
         with connect_v2(self.db_path) as conn:
             roster.delete_class(conn, class_id)
 
@@ -94,7 +107,7 @@ class SQLiteCommandService:
         with connect_v2(self.db_path) as conn:
             return roster.upsert_course(conn, course)
 
-    def delete_course(self, course_id: str) -> None:
+    def delete_course(self, course_id: CourseId) -> None:
         with connect_v2(self.db_path) as conn:
             roster.delete_course(conn, course_id)
 
@@ -102,7 +115,7 @@ class SQLiteCommandService:
         with connect_v2(self.db_path) as conn:
             return roster.upsert_resource_pool(conn, pool)
 
-    def delete_resource_pool(self, pool_id: str) -> None:
+    def delete_resource_pool(self, pool_id: ResourcePoolId) -> None:
         with connect_v2(self.db_path) as conn:
             roster.delete_resource_pool(conn, pool_id)
 
@@ -110,7 +123,7 @@ class SQLiteCommandService:
         with connect_v2(self.db_path) as conn:
             return roster.upsert_event(conn, event)
 
-    def delete_event(self, event_id: str) -> None:
+    def delete_event(self, event_id: EventId) -> None:
         with connect_v2(self.db_path) as conn:
             roster.delete_event(conn, event_id)
 
@@ -120,11 +133,11 @@ class SQLiteCommandService:
         with connect_v2(self.db_path) as conn:
             return rule_ops.upsert_rule(conn, rule)
 
-    def toggle_rule(self, rule_id: str, *, enabled: bool) -> Rule:
+    def toggle_rule(self, rule_id: RuleId, *, enabled: bool) -> Rule:
         with connect_v2(self.db_path) as conn:
             return rule_ops.toggle_rule(conn, rule_id, enabled=enabled)
 
-    def delete_rule(self, rule_id: str) -> None:
+    def delete_rule(self, rule_id: RuleId) -> None:
         with connect_v2(self.db_path) as conn:
             rule_ops.delete_rule(conn, rule_id)
 
@@ -139,7 +152,7 @@ class SQLiteCommandService:
     def run_schedule(
         self,
         *,
-        base_run_id: str | None = None,
+        base_run_id: RunId | None = None,
         allow_partial: bool = True,
         perturbation_weight: int = 50,
         seed: int = 42,
@@ -153,7 +166,7 @@ class SQLiteCommandService:
             note=note,
         )
 
-    def revert_schedule(self, run_id: str) -> ScheduleRunRecord:
+    def revert_schedule(self, run_id: RunId) -> ScheduleRunRecord:
         return self._schedule.revert_schedule(run_id)
 
     def reset_all(self, *, confirm: bool = False) -> None:

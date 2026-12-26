@@ -154,7 +154,7 @@ def test_schedule_diff_verify_report_and_domain_error():
     assert "PASS" in rep.summary()
 
     res = SolveResult(
-        status="OPTIMAL",
+        status="PARTIAL",
         placements=[
             Placement(
                 event_id="ev_1", class_ids=("cl_7_1",), teacher_ids=("t_wang",), day=2, period=6,
@@ -163,10 +163,11 @@ def test_schedule_diff_verify_report_and_domain_error():
         unplaced=[UnplacedItem(event_id="ev_2", missing=1, reason="测试")],
         soft_penalties=[SoftPenaltyItem(rule_id="r1", violations=1, weight=10, penalty=10)],
         total_soft_penalty=10,
-        stats=SolveStats(status="OPTIMAL", wall_time_sec=0.5),
+        stats=SolveStats(status="PARTIAL", wall_time_sec=0.5),
         diff=diff,
     )
-    assert res.status == "OPTIMAL"
+    assert res.status == "PARTIAL"
+    assert res.unplaced[0].event_id == "ev_2"
 
     err = DomainError("CONFLICT", "固定课冲突", {"rule_ids": ["r1", "r2"]})
     assert err.to_dict() == {

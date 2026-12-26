@@ -4,12 +4,22 @@ Pure Pydantic v2 value objects with zero dependency on FastAPI, SQLite, or OR-To
 """
 from __future__ import annotations
 
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, NewType, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 DEFAULT_CHURN_RATIO_THRESHOLD = 0.10
 DEFAULT_CHURN_COUNT_THRESHOLD = 20
+
+# 语义 ID 品牌类型：运行时仍是 str（兼容 JSON/SQLite），静态检查可拦截跨实体串传。
+TeacherId = NewType("TeacherId", str)
+ClassId = NewType("ClassId", str)
+CourseId = NewType("CourseId", str)
+ResourcePoolId = NewType("ResourcePoolId", str)
+EventId = NewType("EventId", str)
+RuleId = NewType("RuleId", str)
+RunId = NewType("RunId", str)
+SessionId = NewType("SessionId", str)
 
 
 class DomainError(Exception):
@@ -73,7 +83,7 @@ class Settings(_FrozenModel):
 
 
 class Teacher(_FrozenModel):
-    id: str
+    id: TeacherId
     name: str
     note: str | None = None
 
@@ -84,7 +94,7 @@ class Teacher(_FrozenModel):
 
 
 class ClassGroup(_FrozenModel):
-    id: str
+    id: ClassId
     name: str
     grade: str
     note: str | None = None
@@ -96,7 +106,7 @@ class ClassGroup(_FrozenModel):
 
 
 class Course(_FrozenModel):
-    id: str
+    id: CourseId
     name: str
     grade: str
     note: str | None = None
@@ -113,7 +123,7 @@ class Course(_FrozenModel):
 
 class ResourcePool(_FrozenModel):
     """Shared venue or equipment pool with integer capacity K >= 1."""
-    id: str
+    id: ResourcePoolId
     name: str
     capacity: int = Field(ge=1)
     note: str | None = None
@@ -126,15 +136,15 @@ class ResourcePool(_FrozenModel):
 
 class Event(_FrozenModel):
     """Schedulable teaching event supporting 1-to-1 and N-teacher M-class co-teaching."""
-    id: str
-    course_id: str
+    id: EventId
+    course_id: CourseId
     course_name: str = ""
     course_short: str = ""
     grade: str = ""
-    class_ids: tuple[str, ...]
-    teacher_ids: tuple[str, ...]
+    class_ids: tuple[ClassId, ...]
+    teacher_ids: tuple[TeacherId, ...]
     weekly_count: int = Field(ge=1)
-    resource_demands: dict[str, int] = Field(default_factory=dict)
+    resource_demands: dict[ResourcePoolId, int] = Field(default_factory=dict)
     tags: tuple[str, ...] = ()
     note: str | None = None
 
@@ -165,13 +175,13 @@ class Event(_FrozenModel):
 
 class Placement(_FrozenModel):
     """One placed single-period cell of an Event."""
-    event_id: str
-    course_id: str = ""
+    event_id: EventId
+    course_id: CourseId = CourseId("")
     course_name: str = ""
     course_short: str = ""
     grade: str = ""
-    class_ids: tuple[str, ...]
-    teacher_ids: tuple[str, ...]
+    class_ids: tuple[ClassId, ...]
+    teacher_ids: tuple[TeacherId, ...]
     day: int = Field(ge=1)
     period: int = Field(ge=1)
     meeting_index: int = Field(default=0, ge=0)
@@ -179,13 +189,13 @@ class Placement(_FrozenModel):
 
 
 class UnplacedItem(_FrozenModel):
-    event_id: str
+    event_id: EventId
     missing: int = Field(ge=1)
     reason: str = ""
 
 
 class SoftPenaltyItem(_FrozenModel):
-    rule_id: str
+    rule_id: RuleId
     note: str = ""
     violations: int = Field(ge=0)
     weight: int = Field(ge=0)
@@ -204,10 +214,10 @@ class SolveStats(_FrozenModel):
 
 class SlotMove(_FrozenModel):
     """Per-event slot delta between a base schedule and a rescheduled timetable."""
-    event_id: str
+    event_id: EventId
     course_name: str = ""
-    class_ids: tuple[str, ...] = ()
-    teacher_ids: tuple[str, ...] = ()
+    class_ids: tuple[ClassId, ...] = ()
+    teacher_ids: tuple[TeacherId, ...] = ()
     removed_slots: tuple[tuple[int, int], ...] = ()
     added_slots: tuple[tuple[int, int], ...] = ()
 
@@ -217,8 +227,8 @@ class ScheduleDiff(_FrozenModel):
     moved_count: int = Field(ge=0)
     total_count: int = Field(ge=0)
     moved_ratio: float = Field(ge=0.0)
-    affected_class_ids: tuple[str, ...] = ()
-    affected_teacher_ids: tuple[str, ...] = ()
+    affected_class_ids: tuple[ClassId, ...] = ()
+    affected_teacher_ids: tuple[TeacherId, ...] = ()
     soft_penalty_delta: int = 0
     churn_warning: bool = False
     changes: tuple[SlotMove, ...] = ()
@@ -234,14 +244,24 @@ class SolveResult(_FrozenModel):
     conflict_rule_ids: list[str] = Field(default_factory=list)
     diff: ScheduleDiff | None = None
 
+    @model_validator(mode="after")
+    def _check_status_invariants(self) -> SolveResult:
+        if self.status == "INFEASIBLE" and self.placements:
+            raise ValueError("INFEASIBLE 结果不得包含 placements")
+        if self.status in ("OPTIMAL", "FEASIBLE") and self.unplaced:
+            raise ValueError(f"{self.status} 结果不得包含 unplaced")
+        if self.status == "PARTIAL" and not self.unplaced:
+            raise ValueError("PARTIAL 结果必须包含 unplaced")
+        return self
+
 
 class Violation(_FrozenModel):
     """Single hard violation or soft warning produced by the independent verifier."""
     code: str
     severity: Literal["hard", "soft"]
     message: str
-    rule_id: str | None = None
-    event_id: str | None = None
+    rule_id: RuleId | None = None
+    event_id: EventId | None = None
     day: int | None = None
     period: int | None = None
     penalty: int = Field(default=0, ge=0)
@@ -255,7 +275,8 @@ class VerifyReport(_FrozenModel):
 
     @property
     def passed(self) -> bool:
-        return not self.violations
+        """严格等价于不存在 severity=='hard' 的 violation（禁止伪造通过）。"""
+        return not any(v.severity == "hard" for v in self.violations)
 
     def summary(self) -> str:
         status = "PASS" if self.passed else "FAIL"
@@ -272,7 +293,7 @@ class VerifyReport(_FrozenModel):
 
 class CustomRuleSpec(_FrozenModel):
     """Declarative metadata for a future Tier-2 sandboxed rule (e.g., Starlark)."""
-    id: str
+    id: RuleId
     note: str = ""
     engine: Literal["starlark", "restricted_python"] = "starlark"
     source_code: str = Field(min_length=1)
@@ -297,7 +318,7 @@ class CustomRuleHook(Protocol):
         self,
         spec: CustomRuleSpec,
         placements: list[Placement],
-        events_by_id: dict[str, Event],
+        events_by_id: dict[EventId, Event],
         settings: Settings,
     ) -> list[Violation]:
         """Independently verify placements against the custom rule."""

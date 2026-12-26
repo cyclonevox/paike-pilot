@@ -7,24 +7,32 @@ from __future__ import annotations
 
 from typing import Any, Literal, Protocol
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .models import (
     DEFAULT_CHURN_COUNT_THRESHOLD,
     DEFAULT_CHURN_RATIO_THRESHOLD,
     ClassGroup,
+    ClassId,
     Course,
+    CourseId,
     CustomRuleHook,
     CustomRuleSpec,
     Event,
+    EventId,
     Placement,
     ResourcePool,
+    ResourcePoolId,
+    RuleId,
+    RunId,
     ScheduleDiff,
+    SessionId,
     Settings,
     SoftPenaltyItem,
     SolveResult,
     SolveStats,
     Teacher,
+    TeacherId,
     UnplacedItem,
     VerifyReport,
     Violation,
@@ -40,8 +48,8 @@ class _FrozenDTO(BaseModel):
 
 
 class ScheduleRunRecord(_FrozenDTO):
-    run_id: str
-    base_run_id: str | None = None
+    run_id: RunId
+    base_run_id: RunId | None = None
     status: Literal["OPTIMAL", "FEASIBLE", "PARTIAL"]
     placed: int = Field(ge=0)
     unplaced_count: int = Field(ge=0)
@@ -105,22 +113,30 @@ class Proposal(_FrozenDTO):
     proposal_id: str
     summary: str
     mutations: list[Mutation] = Field(default_factory=list)
-    base_run_id: str | None = None
+    base_run_id: RunId | None = None
     dry_run: DryRunReport | None = None
     auto_run_schedule: bool = True
     warnings: list[str] = Field(default_factory=list)
 
 
 class AgentSessionRecord(_FrozenDTO):
-    session_id: str
+    session_id: SessionId
     status: Literal["idle", "waiting_approval", "completed"] = "idle"
     messages: list[dict[str, Any]] = Field(default_factory=list)
     pending_proposal: Proposal | None = None
     updated_at: str = ""
 
+    @model_validator(mode="after")
+    def _check_approval_invariant(self) -> AgentSessionRecord:
+        if self.status == "waiting_approval" and self.pending_proposal is None:
+            raise ValueError("waiting_approval 会话必须携带 pending_proposal")
+        if self.status != "waiting_approval" and self.pending_proposal is not None:
+            raise ValueError("非 waiting_approval 会话不得残留 pending_proposal")
+        return self
+
 
 class AgentTurnResponse(_FrozenDTO):
-    session_id: str
+    session_id: SessionId
     status: Literal["idle", "waiting_approval", "completed"]
     reply: str
     proposal: Proposal | None = None
@@ -129,10 +145,10 @@ class AgentTurnResponse(_FrozenDTO):
 
 
 class ApprovalResult(_FrozenDTO):
-    session_id: str
+    session_id: SessionId
     approved: bool
     applied_count: int = Field(default=0, ge=0)
-    run_id: str | None = None
+    run_id: RunId | None = None
     status: str = ""
     summary: str = ""
     diff: ScheduleDiff | None = None
@@ -248,8 +264,8 @@ class QueryPort(Protocol):
         self,
         *,
         grade: str | None = None,
-        class_id: str | None = None,
-        teacher_id: str | None = None,
+        class_id: ClassId | None = None,
+        teacher_id: TeacherId | None = None,
         course_short: str | None = None,
     ) -> list[Event]:
         ...
@@ -272,13 +288,13 @@ class QueryPort(Protocol):
     def get_schedule(
         self,
         *,
-        run_id: str | None = None,
-        class_id: str | None = None,
-        teacher_id: str | None = None,
+        run_id: RunId | None = None,
+        class_id: ClassId | None = None,
+        teacher_id: TeacherId | None = None,
     ) -> tuple[ScheduleRunRecord | None, list[Placement], list[UnplacedItem]]:
         ...
 
-    def get_session(self, session_id: str) -> AgentSessionRecord | None:
+    def get_session(self, session_id: SessionId) -> AgentSessionRecord | None:
         ...
 
 
@@ -289,40 +305,40 @@ class CommandPort(Protocol):
     def upsert_teacher(self, teacher: Teacher) -> Teacher:
         ...
 
-    def delete_teacher(self, teacher_id: str) -> None:
+    def delete_teacher(self, teacher_id: TeacherId) -> None:
         ...
 
     def upsert_class(self, cls: ClassGroup) -> ClassGroup:
         ...
 
-    def delete_class(self, class_id: str) -> None:
+    def delete_class(self, class_id: ClassId) -> None:
         ...
 
     def upsert_course(self, course: Course) -> Course:
         ...
 
-    def delete_course(self, course_id: str) -> None:
+    def delete_course(self, course_id: CourseId) -> None:
         ...
 
     def upsert_resource_pool(self, pool: ResourcePool) -> ResourcePool:
         ...
 
-    def delete_resource_pool(self, pool_id: str) -> None:
+    def delete_resource_pool(self, pool_id: ResourcePoolId) -> None:
         ...
 
     def upsert_event(self, event: Event) -> Event:
         ...
 
-    def delete_event(self, event_id: str) -> None:
+    def delete_event(self, event_id: EventId) -> None:
         ...
 
     def upsert_rule(self, rule: Rule) -> Rule:
         ...
 
-    def toggle_rule(self, rule_id: str, *, enabled: bool) -> Rule:
+    def toggle_rule(self, rule_id: RuleId, *, enabled: bool) -> Rule:
         ...
 
-    def delete_rule(self, rule_id: str) -> None:
+    def delete_rule(self, rule_id: RuleId) -> None:
         ...
 
     def apply_default_presets(self) -> list[Rule]:
@@ -334,7 +350,7 @@ class CommandPort(Protocol):
     def run_schedule(
         self,
         *,
-        base_run_id: str | None = None,
+        base_run_id: RunId | None = None,
         allow_partial: bool = True,
         perturbation_weight: int = 50,
         seed: int = 42,
@@ -342,7 +358,7 @@ class CommandPort(Protocol):
     ) -> tuple[ScheduleRunRecord, SolveResult]:
         ...
 
-    def revert_schedule(self, run_id: str) -> ScheduleRunRecord:
+    def revert_schedule(self, run_id: RunId) -> ScheduleRunRecord:
         ...
 
     def reset_all(self, *, confirm: bool = False) -> None:

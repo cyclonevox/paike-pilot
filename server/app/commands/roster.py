@@ -7,12 +7,17 @@ from datetime import datetime
 
 from ..domain.models import (
     ClassGroup,
+    ClassId,
     Course,
+    CourseId,
     DomainError,
     Event,
+    EventId,
     ResourcePool,
+    ResourcePoolId,
     Settings,
     Teacher,
+    TeacherId,
 )
 from ..domain.ports import AgentSessionRecord
 from ..infra import fetch_all, fetch_one, set_settings, wipe_all
@@ -58,10 +63,11 @@ def upsert_teacher(conn: sqlite3.Connection, teacher: Teacher) -> Teacher:
     except sqlite3.IntegrityError as exc:
         raise _constraint_error(exc) from exc
     row = fetch_one(conn, "SELECT id, name, note FROM teachers WHERE id = ?", (t.id,))
+    assert row is not None
     return Teacher(**row)
 
 
-def delete_teacher(conn: sqlite3.Connection, teacher_id: str) -> None:
+def delete_teacher(conn: sqlite3.Connection, teacher_id: TeacherId) -> None:
     _ensure_exists(conn, "teachers", teacher_id, "TEACHER_NOT_FOUND", "教师")
     conn.execute("DELETE FROM teachers WHERE id = ?", (teacher_id,))
     _dangling_event_cleanup(conn)
@@ -79,10 +85,11 @@ def upsert_class(conn: sqlite3.Connection, cls: ClassGroup) -> ClassGroup:
     except sqlite3.IntegrityError as exc:
         raise _constraint_error(exc) from exc
     row = fetch_one(conn, "SELECT id, name, grade, note FROM classes WHERE id = ?", (c.id,))
+    assert row is not None
     return ClassGroup(**row)
 
 
-def delete_class(conn: sqlite3.Connection, class_id: str) -> None:
+def delete_class(conn: sqlite3.Connection, class_id: ClassId) -> None:
     _ensure_exists(conn, "classes", class_id, "CLASS_NOT_FOUND", "班级")
     conn.execute("DELETE FROM classes WHERE id = ?", (class_id,))
     _dangling_event_cleanup(conn)
@@ -100,10 +107,11 @@ def upsert_course(conn: sqlite3.Connection, course: Course) -> Course:
     except sqlite3.IntegrityError as exc:
         raise _constraint_error(exc) from exc
     row = fetch_one(conn, "SELECT id, name, grade, note FROM courses WHERE id = ?", (c.id,))
+    assert row is not None
     return Course(**row)
 
 
-def delete_course(conn: sqlite3.Connection, course_id: str) -> None:
+def delete_course(conn: sqlite3.Connection, course_id: CourseId) -> None:
     _ensure_exists(conn, "courses", course_id, "COURSE_NOT_FOUND", "课程")
     conn.execute("DELETE FROM courses WHERE id = ?", (course_id,))
 
@@ -122,10 +130,11 @@ def upsert_resource_pool(conn: sqlite3.Connection, pool: ResourcePool) -> Resour
     row = fetch_one(
         conn, "SELECT id, name, capacity, note FROM resource_pools WHERE id = ?", (p.id,),
     )
+    assert row is not None
     return ResourcePool(**row)
 
 
-def delete_resource_pool(conn: sqlite3.Connection, pool_id: str) -> None:
+def delete_resource_pool(conn: sqlite3.Connection, pool_id: ResourcePoolId) -> None:
     _ensure_exists(conn, "resource_pools", pool_id, "RESOURCE_POOL_NOT_FOUND", "资源池")
     conn.execute("DELETE FROM resource_pools WHERE id = ?", (pool_id,))
     for row in fetch_all(conn, "SELECT id, resource_demands_json FROM events"):
@@ -220,7 +229,7 @@ def upsert_event(conn: sqlite3.Connection, event: Event) -> Event:
     return _load_event(conn, ev.id)
 
 
-def delete_event(conn: sqlite3.Connection, event_id: str) -> None:
+def delete_event(conn: sqlite3.Connection, event_id: EventId) -> None:
     _ensure_exists(conn, "events", event_id, "EVENT_NOT_FOUND", "事件")
     conn.execute("DELETE FROM events WHERE id = ?", (event_id,))
 

@@ -11,19 +11,20 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from ..api.deps import build_services
-from ..commands import SQLiteCommandService
-from ..domain import (
+from app.agent.runtime import AgentRuntime
+from app.api.deps import build_services
+from app.commands import SQLiteCommandService
+from app.domain import (
     AgentTurnResponse,
     LLMResponse,
     LLMTransport,
     Mutation,
+    SessionId,
     ToolCallRequest,
     dump_rule,
     dump_rule_json,
 )
-from ..infra import connect_v2, fetch_all, fetch_one
-from .runtime import AgentRuntime
+from app.infra import connect_v2, fetch_all, fetch_one
 
 _BASE_CACHE: dict[str, dict[str, Any]] = {}
 _CALL_COUNTER = 0
@@ -257,7 +258,7 @@ class EvalAgentRuntime:
         return f"eval_{fixture.name}"
 
     def send_message(self, session_id: str, message: str) -> AgentTurnResponse:
-        return self.runtime.handle_message(session_id, message)
+        return self.runtime.handle_message(SessionId(session_id), message)
 
 
 def runtime_factory(transport: LLMTransport | None = None) -> EvalAgentRuntime:

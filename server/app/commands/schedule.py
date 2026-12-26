@@ -5,7 +5,7 @@ import sqlite3
 import uuid
 from pathlib import Path
 
-from ..domain.models import DomainError, SolveResult
+from ..domain.models import DomainError, RunId, SolveResult
 from ..domain.ports import ScheduleRunRecord, SolverPort, VerifierPort
 from ..infra import (
     MAX_SCHEDULE_RUNS,
@@ -35,7 +35,7 @@ class ScheduleCommands:
     def run_schedule(
         self,
         *,
-        base_run_id: str | None = None,
+        base_run_id: RunId | None = None,
         allow_partial: bool = True,
         perturbation_weight: int = 50,
         seed: int = 42,
@@ -163,7 +163,7 @@ class ScheduleCommands:
             raise DomainError("PERSIST_FAILED", f"课表落库失败：{exc}") from exc
         return record, result
 
-    def revert_schedule(self, run_id: str) -> ScheduleRunRecord:
+    def revert_schedule(self, run_id: RunId) -> ScheduleRunRecord:
         with connect_v2(self.db_path) as conn, transaction(conn):
             row = fetch_one(
                 conn, "SELECT * FROM schedule_runs WHERE run_id = ?", (run_id,),

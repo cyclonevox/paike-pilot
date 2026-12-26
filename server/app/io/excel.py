@@ -4,6 +4,7 @@ from __future__ import annotations
 import io
 import json
 import re
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 from openpyxl import Workbook, load_workbook
@@ -11,8 +12,17 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 from pydantic import ValidationError
 
-from ..domain.models import ClassGroup, Course, DomainError, Event, ResourcePool, Settings, Teacher
-from ..domain.ports import CommandPort, Mutation, QueryPort
+from ..domain.models import (
+    ClassGroup,
+    Course,
+    DomainError,
+    Event,
+    ResourcePool,
+    RunId,
+    Settings,
+    Teacher,
+)
+from ..domain.ports import CommandPort, Mutation, MutationOp, QueryPort
 
 SHEET_SETTINGS, SHEET_TEACHERS, SHEET_CLASSES = "Settings", "Teachers", "Classes"
 SHEET_COURSES, SHEET_POOLS, SHEET_EVENTS = "Courses", "ResourcePools", "Events"
@@ -216,7 +226,7 @@ def _parse_settings(wb, command) -> Settings | None:
 def _parse_simple(wb, sheet, cls, fields, int_fields=()) -> list[tuple[int, Any]]:
     out = []
     for rownum, row in _sheet_rows(wb, sheet, fields, ("note",)):
-        data = {
+        data: dict[str, Any] = {
             f: _to_int(row[f], sheet, rownum, f) if f in int_fields else _text(row[f])
             for f in fields
         }
@@ -264,7 +274,9 @@ def _parse_entities(wb) -> dict[str, list[tuple[int, Any]]]:
 
 
 def _existing_ids(command, replace_existing) -> dict[str, set[str]]:
-    empty = {"teachers": set(), "classes": set(), "courses": set(), "pools": set()}
+    empty: dict[str, set[str]] = {
+        "teachers": set(), "classes": set(), "courses": set(), "pools": set(),
+    }
     if replace_existing:
         return empty
     query = getattr(command, "query", None)
@@ -312,11 +324,12 @@ def import_master_workbook(
         mutations.append(
             Mutation(op="update_settings", payload=settings.model_dump(), summary="导入排课设置"),
         )
-    for op, key in (
+    entity_ops: tuple[tuple[MutationOp, str], ...] = (
         ("upsert_teacher", "teachers"), ("upsert_class", "classes"),
         ("upsert_course", "courses"), ("upsert_resource_pool", "pools"),
         ("upsert_event", "events"),
-    ):
+    )
+    for op, key in entity_ops:
         mutations.extend(
             Mutation(op=op, payload=obj.model_dump(mode="json"), summary=f"导入 {key} {obj.id}")
             for _, obj in entities[key]
@@ -344,8 +357,8 @@ def _safe_title(raw: str, used: set[str]) -> str:
     return title
 
 
-def _names(ids: tuple[str, ...], mapping: dict[str, str]) -> str:
-    return "、".join(mapping.get(x, x) for x in ids)
+def _names(ids: Iterable[Any], mapping: Mapping[Any, str]) -> str:
+    return "、".join(str(mapping.get(x, x)) for x in ids)
 
 
 def _day_name(day: int) -> str:
@@ -379,7 +392,7 @@ def _grid_sheet(wb, title, heading, settings, entries, used) -> None:
         ws.column_dimensions[get_column_letter(1 + d)].width = 22
 
 
-def export_timetable_workbook(query: QueryPort, *, run_id: str | None = None) -> bytes:
+def export_timetable_workbook(query: QueryPort, *, run_id: RunId | None = None) -> bytes:
     record, placements, unplaced = query.get_schedule(run_id=run_id)
     if record is None:
         if run_id is not None:

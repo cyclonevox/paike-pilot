@@ -6,10 +6,11 @@ SHELL := /bin/bash
 PY := server/.venv/bin/python
 PIP := server/.venv/bin/pip
 RUFF := server/.venv/bin/ruff
+MYPY := server/.venv/bin/mypy
 COMPOSE := docker compose
 EVAL_ENV := PYTHONPATH=server:.
 
-.PHONY: help setup lint test eval eval-live acceptance run docker-build docker-up docker-down docker-logs ci
+.PHONY: help setup lint arch-lint test eval eval-live acceptance run docker-build docker-up docker-down docker-logs ci
 
 help: ## 显示可用目标
 	@grep -E '^[a-zA-Z_-]+:.*?##' $(MAKEFILE_LIST) | awk 'BEGIN{FS=":.*?## "}; {printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}'
@@ -18,10 +19,18 @@ setup: ## 安装/补齐本地 Python 依赖（仅 server/.venv）
 	@test -x $(PY) || python3 -m venv server/.venv
 	$(PIP) install -q -r server/requirements.txt
 
-lint: ## ruff 静态检查（server + evals）
+lint: ## Layer-2 门禁：ruff + mypy + arch_lint（含 --self-test）
 	@test -x $(RUFF) || $(PIP) install -q ruff
+	@test -x $(MYPY) || $(PIP) install -q "mypy>=1.11"
 	$(RUFF) check server evals
+	$(MYPY) server/app evals
+	$(PY) scripts/arch_lint.py
+	$(PY) scripts/arch_lint.py --self-test
 	@echo "lint OK"
+
+arch-lint: ## 架构边界与倒三角预算静态门禁
+	$(PY) scripts/arch_lint.py
+	$(PY) scripts/arch_lint.py --self-test
 
 test: ## v2 单元/集成测试（离线）
 	$(PY) -m pytest server/tests/v2 -v

@@ -6,6 +6,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, File, Query, UploadFile
 from fastapi.responses import Response
 
+from ..domain import RunId
 from ..io import (
     export_master_workbook,
     export_timetable_workbook,
@@ -50,7 +51,9 @@ def export_timetable(
     run_id: str | None = Query(None),
     services: AppServices = Depends(get_services),
 ) -> Response:
-    data = export_timetable_workbook(services.query, run_id=run_id)
+    data = export_timetable_workbook(
+        services.query, run_id=RunId(run_id) if run_id is not None else None
+    )
     return Response(
         content=data,
         media_type=XLSX_MEDIA_TYPE,

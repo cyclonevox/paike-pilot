@@ -13,17 +13,23 @@ from app.domain import (
     AvailabilityRule,
     CardinalityRule,
     ClassGroup,
+    ClassId,
     Course,
+    CourseId,
     Event,
+    EventId,
     EventSelector,
     PinRule,
     ResourceCapacityRule,
     ResourcePool,
+    ResourcePoolId,
     Rule,
+    RuleId,
     SequenceRule,
     Settings,
     SlotSelector,
     Teacher,
+    TeacherId,
 )
 
 SETTINGS_20C = Settings(days_per_week=5, periods_per_day=8, morning_periods=4)
@@ -136,24 +142,24 @@ TEACHER_ID_BY_NAME: dict[str, str] = {
 }
 
 
-def teacher_id(name: str) -> str:
+def teacher_id(name: str) -> TeacherId:
     """Return the stable domain teacher id for a Chinese teacher name."""
     try:
-        return TEACHER_ID_BY_NAME[name]
+        return TeacherId(TEACHER_ID_BY_NAME[name])
     except KeyError as exc:
         raise KeyError(f"未知教师: {name}") from exc
 
 
-def class_id(grade: str, number: int) -> str:
-    return f"cl_{GRADE_NUMBER[grade]}_{number}"
+def class_id(grade: str, number: int) -> ClassId:
+    return ClassId(f"cl_{GRADE_NUMBER[grade]}_{number}")
 
 
 def class_name(grade: str, number: int) -> str:
     return f"{grade}{number}班"
 
 
-def course_id(grade: str, subject: str) -> str:
-    return f"co_{GRADE_NUMBER[grade]}_{SUBJECT_CODES[subject]}"
+def course_id(grade: str, subject: str) -> CourseId:
+    return CourseId(f"co_{GRADE_NUMBER[grade]}_{SUBJECT_CODES[subject]}")
 
 
 def grade_subjects(grade: str) -> tuple[str, ...]:
@@ -368,17 +374,19 @@ def _build_events() -> tuple[Event, ...]:
             cls_id = class_id(grade, number)
             for subject in grade_subjects(grade):
                 teacher_name = assignment[(cls_name, subject)]
-                demands: dict[str, int] = {}
+                demands: dict[ResourcePoolId, int] = {}
                 tags: tuple[str, ...] = ()
                 if subject == "体育":
-                    demands = {"playground": 1}
+                    demands = {ResourcePoolId("playground"): 1}
                     tags = ("pe",)
                 elif subject == "信息技术":
-                    demands = {"computer_room": 1}
+                    demands = {ResourcePoolId("computer_room"): 1}
                     tags = ("it",)
                 events.append(
                     Event(
-                        id=f"ev_{GRADE_NUMBER[grade]}_{number}_{SUBJECT_CODES[subject]}",
+                        id=EventId(
+                            f"ev_{GRADE_NUMBER[grade]}_{number}_{SUBJECT_CODES[subject]}"
+                        ),
                         course_id=course_id(grade, subject),
                         course_name=f"{grade}·{subject}",
                         course_short=subject,
@@ -398,7 +406,7 @@ def _build_baseline_rules() -> tuple[Rule, ...]:
     tid = teacher_id
     return (
         PinRule(
-            id="gold_homeroom_monday_p1",
+            id=RuleId("gold_homeroom_monday_p1"),
             selector=EventSelector(course_shorts=("班会",)),
             day=1,
             period=1,
@@ -407,7 +415,7 @@ def _build_baseline_rules() -> tuple[Rule, ...]:
             note="各班班会固定周一第1节",
         ),
         CardinalityRule(
-            id="gold_chinese_daily_min_1",
+            id=RuleId("gold_chinese_daily_min_1"),
             selector=EventSelector(course_shorts=("语文",)),
             group_by="event",
             window="day",
@@ -417,7 +425,7 @@ def _build_baseline_rules() -> tuple[Rule, ...]:
             note="语文每天至少一节",
         ),
         SequenceRule(
-            id="gold_chinese_isolated",
+            id=RuleId("gold_chinese_isolated"),
             mode="isolated",
             selector=EventSelector(course_shorts=("语文",)),
             hard=True,
@@ -425,7 +433,7 @@ def _build_baseline_rules() -> tuple[Rule, ...]:
             note="语文同一天两节不连排",
         ),
         CardinalityRule(
-            id="gold_math_english_daily_1",
+            id=RuleId("gold_math_english_daily_1"),
             selector=EventSelector(course_shorts=("数学", "英语")),
             group_by="event",
             window="day",
@@ -436,7 +444,7 @@ def _build_baseline_rules() -> tuple[Rule, ...]:
             note="数学/英语每天恰好一节",
         ),
         CardinalityRule(
-            id="gold_side_daily_max_1",
+            id=RuleId("gold_side_daily_max_1"),
             selector=EventSelector(
                 course_shorts=("道德与法治", "历史", "地理", "生物", "体育", "劳动")
             ),
@@ -448,7 +456,7 @@ def _build_baseline_rules() -> tuple[Rule, ...]:
             note="副科同一门课每天至多一节",
         ),
         AvailabilityRule(
-            id="gold_unavail_zhang_jianguo_wed_pm",
+            id=RuleId("gold_unavail_zhang_jianguo_wed_pm"),
             selector=EventSelector(teacher_ids=(tid("张建国"),)),
             slots=SlotSelector(days=(3,), periods=(5, 6, 7, 8)),
             hard=True,
@@ -456,7 +464,7 @@ def _build_baseline_rules() -> tuple[Rule, ...]:
             note="张建国周三下午教研不排课",
         ),
         AvailabilityRule(
-            id="gold_unavail_wang_zhiqiang_fri_pm",
+            id=RuleId("gold_unavail_wang_zhiqiang_fri_pm"),
             selector=EventSelector(teacher_ids=(tid("王志强"),)),
             slots=SlotSelector(days=(5,), periods=(5, 6, 7, 8)),
             hard=True,
@@ -464,7 +472,7 @@ def _build_baseline_rules() -> tuple[Rule, ...]:
             note="王志强周五下午备课不排课",
         ),
         AvailabilityRule(
-            id="gold_unavail_huang_rong_thu_p8",
+            id=RuleId("gold_unavail_huang_rong_thu_p8"),
             selector=EventSelector(teacher_ids=(tid("黄蓉"),)),
             slots=SlotSelector(days=(4,), periods=(8,)),
             hard=True,
@@ -472,7 +480,7 @@ def _build_baseline_rules() -> tuple[Rule, ...]:
             note="黄蓉周四第8节行政会",
         ),
         AvailabilityRule(
-            id="gold_unavail_class_7_2_thu_am",
+            id=RuleId("gold_unavail_class_7_2_thu_am"),
             selector=EventSelector(class_ids=(class_id("七年级", 2),)),
             slots=SlotSelector(days=(4,), periods=(1, 2, 3, 4)),
             hard=True,
@@ -480,7 +488,7 @@ def _build_baseline_rules() -> tuple[Rule, ...]:
             note="七年级2班周四上午区里比赛",
         ),
         AvailabilityRule(
-            id="gold_unavail_class_9_6_tue_p78",
+            id=RuleId("gold_unavail_class_9_6_tue_p78"),
             selector=EventSelector(class_ids=(class_id("九年级", 6),)),
             slots=SlotSelector(days=(2,), periods=(7, 8)),
             hard=True,
@@ -488,7 +496,7 @@ def _build_baseline_rules() -> tuple[Rule, ...]:
             note="九年级6班周二末两节家长会彩排",
         ),
         CardinalityRule(
-            id="gold_teacher_cap_zhao_min_5",
+            id=RuleId("gold_teacher_cap_zhao_min_5"),
             selector=EventSelector(teacher_ids=(tid("赵敏"),)),
             group_by="teacher",
             window="day",
@@ -498,7 +506,7 @@ def _build_baseline_rules() -> tuple[Rule, ...]:
             note="体育赵敏每天最多5节",
         ),
         CardinalityRule(
-            id="gold_teacher_cap_gao_feng_5",
+            id=RuleId("gold_teacher_cap_gao_feng_5"),
             selector=EventSelector(teacher_ids=(tid("高峰"),)),
             group_by="teacher",
             window="day",
@@ -508,7 +516,7 @@ def _build_baseline_rules() -> tuple[Rule, ...]:
             note="体育高峰每天最多5节",
         ),
         CardinalityRule(
-            id="gold_teacher_cap_li_na_6",
+            id=RuleId("gold_teacher_cap_li_na_6"),
             selector=EventSelector(teacher_ids=(tid("李娜"),)),
             group_by="teacher",
             window="day",
@@ -518,7 +526,7 @@ def _build_baseline_rules() -> tuple[Rule, ...]:
             note="语英兼课李娜每天最多6节",
         ),
         CardinalityRule(
-            id="gold_teacher_cap_huang_rong_6",
+            id=RuleId("gold_teacher_cap_huang_rong_6"),
             selector=EventSelector(teacher_ids=(tid("黄蓉"),)),
             group_by="teacher",
             window="day",
@@ -528,7 +536,7 @@ def _build_baseline_rules() -> tuple[Rule, ...]:
             note="道法历史兼课黄蓉每天最多6节",
         ),
         AvailabilityRule(
-            id="gold_pe_avoid_first_two_periods",
+            id=RuleId("gold_pe_avoid_first_two_periods"),
             selector=EventSelector(course_shorts=("体育",)),
             slots=SlotSelector(days=None, periods=(1, 2)),
             hard=True,
@@ -536,7 +544,7 @@ def _build_baseline_rules() -> tuple[Rule, ...]:
             note="体育不排每天第1、2节",
         ),
         AvailabilityRule(
-            id="gold_it_avoid_fri_pm",
+            id=RuleId("gold_it_avoid_fri_pm"),
             selector=EventSelector(course_shorts=("信息技术",)),
             slots=SlotSelector(days=(5,), periods=(5, 6, 7, 8)),
             hard=True,
@@ -544,7 +552,7 @@ def _build_baseline_rules() -> tuple[Rule, ...]:
             note="信息技术周五下午不排",
         ),
         AvailabilityRule(
-            id="gold_music_avoid_fri_pm",
+            id=RuleId("gold_music_avoid_fri_pm"),
             selector=EventSelector(course_shorts=("音乐",)),
             slots=SlotSelector(days=(5,), periods=(5, 6, 7, 8)),
             hard=True,
@@ -552,7 +560,7 @@ def _build_baseline_rules() -> tuple[Rule, ...]:
             note="音乐周五下午不排",
         ),
         SequenceRule(
-            id="gold_music_art_same_slot_g7",
+            id=RuleId("gold_music_art_same_slot_g7"),
             mode="same_slot",
             groups=(
                 EventSelector(teacher_ids=(tid("陈静"),), grades=("七年级",)),
@@ -563,7 +571,7 @@ def _build_baseline_rules() -> tuple[Rule, ...]:
             note="七年级音乐陈静与美术刘洋同堂锁步",
         ),
         SequenceRule(
-            id="gold_science_block_2",
+            id=RuleId("gold_science_block_2"),
             mode="block",
             selector=EventSelector(course_shorts=("物理", "化学")),
             size=2,
@@ -573,7 +581,7 @@ def _build_baseline_rules() -> tuple[Rule, ...]:
             note="理化每周一次两连堂实验",
         ),
         CardinalityRule(
-            id="gold_science_daily_max_2",
+            id=RuleId("gold_science_daily_max_2"),
             selector=EventSelector(course_shorts=("物理", "化学")),
             group_by="event",
             window="day",
@@ -583,11 +591,11 @@ def _build_baseline_rules() -> tuple[Rule, ...]:
             note="理化连堂日可两节，每天至多2节",
         ),
         ResourceCapacityRule(
-            id="gold_computer_room_capacity_1",
+            id=RuleId("gold_computer_room_capacity_1"),
             selector=EventSelector(course_shorts=("信息技术",)),
             capacity=1,
             demand_mode="pool",
-            pool_id="computer_room",
+            pool_id=ResourcePoolId("computer_room"),
             hard=True,
             source="manual",
             note="机房仅一间，同一时段至多1个班上信息技术",
@@ -604,9 +612,9 @@ def build_school_20c() -> SchoolFixture:
         classes=_build_classes(),
         courses=_build_courses(),
         resource_pools=(
-            ResourcePool(id="playground", name="操场", capacity=3, note="同时最多3个班上体育"),
-            ResourcePool(id="computer_room", name="计算机房", capacity=1, note="一间机房"),
-            ResourcePool(id="lab", name="理化实验室", capacity=2, note="理化实验共用"),
+            ResourcePool(id=ResourcePoolId("playground"), name="操场", capacity=3, note="同时最多3个班上体育"),
+            ResourcePool(id=ResourcePoolId("computer_room"), name="计算机房", capacity=1, note="一间机房"),
+            ResourcePool(id=ResourcePoolId("lab"), name="理化实验室", capacity=2, note="理化实验共用"),
         ),
         events=_build_events(),
         rules=_build_baseline_rules(),

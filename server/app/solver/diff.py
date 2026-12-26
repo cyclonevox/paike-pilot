@@ -9,17 +9,20 @@ from collections import defaultdict
 from ..domain.models import (
     DEFAULT_CHURN_COUNT_THRESHOLD,
     DEFAULT_CHURN_RATIO_THRESHOLD,
+    ClassId,
     Event,
+    EventId,
     Placement,
     ScheduleDiff,
     SlotMove,
+    TeacherId,
 )
 
 
 def compute_diff(
     base_placements: list[Placement],
     new_placements: list[Placement],
-    events_by_id: dict[str, Event],
+    events_by_id: dict[EventId, Event],
     *,
     soft_penalty_delta: int = 0,
     churn_ratio_threshold: float = DEFAULT_CHURN_RATIO_THRESHOLD,
@@ -34,10 +37,10 @@ def compute_diff(
     triggers when the moved ratio exceeds ``churn_ratio_threshold`` or the moved
     count exceeds ``churn_count_threshold``.
     """
-    base_by_event: dict[str, set[tuple[int, int]]] = defaultdict(set)
-    new_by_event: dict[str, set[tuple[int, int]]] = defaultdict(set)
-    base_pl_by_event: dict[str, Placement] = {}
-    new_pl_by_event: dict[str, Placement] = {}
+    base_by_event: dict[EventId, set[tuple[int, int]]] = defaultdict(set)
+    new_by_event: dict[EventId, set[tuple[int, int]]] = defaultdict(set)
+    base_pl_by_event: dict[EventId, Placement] = {}
+    new_pl_by_event: dict[EventId, Placement] = {}
 
     for pl in base_placements:
         base_by_event[pl.event_id].add((pl.day, pl.period))
@@ -48,8 +51,8 @@ def compute_diff(
 
     changes: list[SlotMove] = []
     moved_count = 0
-    affected_classes: set[str] = set()
-    affected_teachers: set[str] = set()
+    affected_classes: set[ClassId] = set()
+    affected_teachers: set[TeacherId] = set()
 
     for event_id in sorted(set(base_by_event) | set(new_by_event)):
         base_slots = base_by_event.get(event_id, set())

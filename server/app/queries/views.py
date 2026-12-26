@@ -7,14 +7,19 @@ from typing import Any
 
 from ..domain.models import (
     ClassGroup,
+    ClassId,
     Course,
     DomainError,
     Event,
+    EventId,
     Placement,
     ResourcePool,
+    RunId,
     ScheduleDiff,
+    SessionId,
     Settings,
     Teacher,
+    TeacherId,
     UnplacedItem,
 )
 from ..domain.ports import AgentSessionRecord, Proposal, ScheduleRunRecord
@@ -70,10 +75,10 @@ def _load_events(conn) -> list[Event]:
         ORDER BY e.id
         """,
     )
-    class_map: dict[str, list[str]] = {}
+    class_map: dict[EventId, list[ClassId]] = {}
     for r in fetch_all(conn, "SELECT event_id, class_id FROM event_classes ORDER BY rowid"):
         class_map.setdefault(r["event_id"], []).append(r["class_id"])
-    teacher_map: dict[str, list[str]] = {}
+    teacher_map: dict[EventId, list[TeacherId]] = {}
     for r in fetch_all(conn, "SELECT event_id, teacher_id FROM event_teachers ORDER BY rowid"):
         teacher_map.setdefault(r["event_id"], []).append(r["teacher_id"])
     events: list[Event] = []
@@ -166,8 +171,8 @@ class SQLiteQueryService:
         self,
         *,
         grade: str | None = None,
-        class_id: str | None = None,
-        teacher_id: str | None = None,
+        class_id: ClassId | None = None,
+        teacher_id: TeacherId | None = None,
         course_short: str | None = None,
     ) -> list[Event]:
         with connect_v2(self.db_path) as conn:
@@ -223,9 +228,9 @@ class SQLiteQueryService:
     def get_schedule(
         self,
         *,
-        run_id: str | None = None,
-        class_id: str | None = None,
-        teacher_id: str | None = None,
+        run_id: RunId | None = None,
+        class_id: ClassId | None = None,
+        teacher_id: TeacherId | None = None,
         pool_id: str | None = None,
     ) -> tuple[ScheduleRunRecord | None, list[Placement], list[UnplacedItem]]:
         with connect_v2(self.db_path) as conn:
@@ -293,7 +298,7 @@ class SQLiteQueryService:
             )
         return run_record_from_row(run_row), placements, unplaced
 
-    def get_session(self, session_id: str) -> AgentSessionRecord | None:
+    def get_session(self, session_id: SessionId) -> AgentSessionRecord | None:
         with connect_v2(self.db_path) as conn:
             row = fetch_one(
                 conn, "SELECT * FROM agent_sessions WHERE session_id = ?", (session_id,),

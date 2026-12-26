@@ -546,7 +546,7 @@ _VERIFIER_CANDIDATES: tuple[str, ...] = (
 )
 
 _AGENT_FACTORY_CANDIDATES: tuple[str, ...] = (
-    "app.agent.eval_adapter:runtime_factory",
+    "evals.agent_adapter:runtime_factory",
     "app.agent.eval:runtime_factory",
     "app.agent:runtime_factory",
 )

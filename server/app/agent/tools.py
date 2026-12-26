@@ -10,12 +10,13 @@ from __future__ import annotations
 import json
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, get_args
+from typing import Any, cast, get_args
 
 from pydantic import ValidationError
 
 from ..domain import (
     ClassGroup,
+    ClassId,
     CommandPort,
     Course,
     DomainError,
@@ -27,11 +28,15 @@ from ..domain import (
     QueryPort,
     ResourcePool,
     Rule,
+    RuleId,
+    RuleSource,
+    RunId,
     ScheduleDiff,
     ScheduleRunRecord,
     Settings,
     SolverPort,
     Teacher,
+    TeacherId,
     ToolDefinition,
     VerifierPort,
     VerifyReport,
@@ -327,7 +332,7 @@ def _extract_id(payload: dict[str, Any], key: str) -> str:
 
 
 def _delete_from_map(
-    entity_map: dict[str, Any],
+    entity_map: dict[Any, Any],
     payload: dict[str, Any],
     id_key: str,
     label: str,
@@ -393,7 +398,7 @@ def apply_mutations_to_snapshot(
                 rule = parse_rule(_unwrap_payload(payload, "rule"))
                 rule_map[rule.id] = rule
             elif op == "toggle_rule":
-                rule_id = _extract_id(payload, "rule_id")
+                rule_id = RuleId(_extract_id(payload, "rule_id"))
                 if rule_id not in rule_map:
                     raise DomainError("RULE_NOT_FOUND", f"规则 {rule_id} 不存在")
                 enabled = payload.get("enabled")
@@ -405,7 +410,7 @@ def apply_mutations_to_snapshot(
                     update={"enabled": enabled}
                 )
             elif op == "delete_rule":
-                rule_id = _extract_id(payload, "rule_id")
+                rule_id = RuleId(_extract_id(payload, "rule_id"))
                 if rule_id not in rule_map:
                     raise DomainError("RULE_NOT_FOUND", f"规则 {rule_id} 不存在")
                 del rule_map[rule_id]
@@ -443,81 +448,6 @@ def apply_mutations_to_snapshot(
         events=list(event_map.values()),
         rules=list(rule_map.values()),
     )
-
-
-def audit_proposal_warnings(
-    mutations: Sequence[Mutation],
-    *,
-    existing_rules: Sequence[Rule],
-    dry_run: DryRunReport,
-) -> list[str]:
-    """代码级确定性防偏审计：高扰动、不可行/缺排、修改/移除已有硬规则。"""
-    warnings: list[str] = []
-    if dry_run.churn_warning:
-        if dry_run.diff is not None:
-            diff = dry_run.diff
-            warnings.append(
-                f"高扰动预警：本次方案将移动 {diff.moved_count}/{diff.total_count} 个课时格"
-                f"（{diff.moved_ratio * 100:.1f}%），超过扰动阈值，请确认是否接受大范围调整。"
-            )
-        else:
-            warnings.append(
-                "高扰动预警：本次方案变更幅度较大，超过扰动阈值，请确认是否接受大范围调整。"
-            )
-
-    if dry_run.unplaced or not dry_run.feasible:
-        parts = [f"沙箱试算状态为 {dry_run.status}"]
-        if dry_run.unplaced:
-            missing_total = sum(item.missing for item in dry_run.unplaced)
-            parts.append(f"未排 {missing_total} 节（{len(dry_run.unplaced)} 项）")
-        else:
-            parts.append("方案不可行")
-        if dry_run.conflict_rule_ids:
-            parts.append("冲突规则：" + "、".join(dry_run.conflict_rule_ids))
-        else:
-            parts.append("未定位到具体冲突规则，可能由实体缺失或容量限制导致")
-        warnings.append(
-            "不可行/缺排告警：" + "，".join(parts) +
-            "；请如实向用户说明冲突点并给出折中建议，不要静默删课。"
-        )
-
-    existing_by_id = {rule.id: rule for rule in existing_rules}
-    hard_actions: dict[str, str] = {}
-    for mutation in mutations:
-        payload = dict(mutation.payload or {})
-        if mutation.op == "delete_rule":
-            rule_id = _try_extract_id(payload, "rule_id")
-            existing = existing_by_id.get(rule_id) if rule_id else None
-            if existing is not None and existing.hard:
-                hard_actions[rule_id] = "删除"
-        elif mutation.op == "toggle_rule":
-            rule_id = _try_extract_id(payload, "rule_id")
-            existing = existing_by_id.get(rule_id) if rule_id else None
-            if existing is not None and existing.hard and payload.get("enabled") is False:
-                hard_actions[rule_id] = "停用"
-        elif mutation.op == "upsert_rule":
-            try:
-                new_rule = parse_rule(_unwrap_payload(payload, "rule"))
-            except DomainError:
-                continue
-            existing = existing_by_id.get(new_rule.id)
-            if existing is None or not existing.hard:
-                continue
-            if not new_rule.enabled:
-                hard_actions[new_rule.id] = "停用"
-            elif not new_rule.hard:
-                hard_actions[new_rule.id] = "降级为软约束"
-    if hard_actions:
-        descriptions: list[str] = []
-        for rule_id, action in hard_actions.items():
-            rule = existing_by_id[rule_id]
-            label = rule.note.strip() or f"{rule.kind} 规则"
-            descriptions.append(f"{rule_id}（{label}，将被{action}）")
-        warnings.append(
-            "「提案将修改/移除已有硬约束」：" + "；".join(descriptions) +
-            "。请确认这是您的明确要求；如非本意，请保留或放宽该硬规则后再提议。"
-        )
-    return warnings
 
 
 class ToolExecutor:
@@ -676,7 +606,9 @@ class ToolExecutor:
             ]
         else:
             raw_events = self.query_port.list_events(
-                grade=grade, class_id=class_id, teacher_id=teacher_id
+                grade=grade,
+                class_id=ClassId(class_id) if class_id else None,
+                teacher_id=TeacherId(teacher_id) if teacher_id else None,
             )
             items = []
             for event in raw_events:
@@ -739,7 +671,10 @@ class ToolExecutor:
             )
         if kind is not None and kind not in _RULE_KINDS:
             raise DomainError("INVALID_ARGUMENTS", f"kind 必须是 {_RULE_KINDS} 之一")
-        rules = self.query_port.list_rules(enabled=enabled, source=source, kind=kind)
+        source_filter = cast(RuleSource, source) if source is not None else None
+        rules = self.query_port.list_rules(
+            enabled=enabled, source=source_filter, kind=kind
+        )
         filtered = [
             rule for rule in rules
             if (enabled is None or rule.enabled == enabled)
@@ -772,22 +707,24 @@ class ToolExecutor:
         filter_id = _opt_str(args, "filter_id")
         if scope == "run" and not run_id:
             raise DomainError("INVALID_ARGUMENTS", "scope='run' 时必须提供 run_id")
-        class_id: str | None = None
-        teacher_id: str | None = None
+        class_id: ClassId | None = None
+        teacher_id: TeacherId | None = None
         if filter_id:
             class_ids = {item.id for item in self.query_port.list_classes()}
             teacher_ids = {item.id for item in self.query_port.list_teachers()}
             if filter_id in class_ids:
-                class_id = filter_id
+                class_id = ClassId(filter_id)
             elif filter_id in teacher_ids:
-                teacher_id = filter_id
+                teacher_id = TeacherId(filter_id)
             else:
                 raise DomainError(
                     "UNKNOWN_FILTER_ID",
                     f"filter_id「{filter_id}」既不是已知班级也不是已知老师",
                 )
         record, placements, unplaced = self.query_port.get_schedule(
-            run_id=run_id, class_id=class_id, teacher_id=teacher_id
+            run_id=RunId(run_id) if run_id else None,
+            class_id=class_id,
+            teacher_id=teacher_id,
         )
         if run_id and record is None:
             raise DomainError("RUN_NOT_FOUND", f"未找到排课版本 {run_id}")
@@ -817,7 +754,8 @@ class ToolExecutor:
         if raw_mutations is None:
             raise DomainError("INVALID_ARGUMENTS", "缺少 candidate_mutations 数组")
         mutations = normalize_mutations(raw_mutations)
-        base_run_id = _opt_str(args, "base_run_id")
+        raw_base_run_id = _opt_str(args, "base_run_id")
+        base_run_id = RunId(raw_base_run_id) if raw_base_run_id else None
         allow_partial = _opt_bool(args, "allow_partial", True)
         assert allow_partial is not None
 
@@ -831,7 +769,7 @@ class ToolExecutor:
 
         base_record: ScheduleRunRecord | None = None
         base_placements: list[Placement] = []
-        effective_base_run_id: str | None = None
+        effective_base_run_id: RunId | None = None
         if base_run_id:
             record, placements, _ = self.query_port.get_schedule(run_id=base_run_id)
             if record is None:
@@ -935,7 +873,7 @@ class ToolExecutor:
         rule_by_id = {rule.id: rule for rule in state.rules}
         conflict_notes: dict[str, str] = {}
         for rule_id in conflict_rule_ids:
-            rule = rule_by_id.get(rule_id)
+            rule = rule_by_id.get(RuleId(rule_id))
             if rule is None:
                 conflict_notes[rule_id] = (
                     f"规则 {rule_id} 未在当前规则集中找到（可能已被删除或由隐式条件触发），"

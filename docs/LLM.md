@@ -16,17 +16,21 @@
 
 LLM 永远不直接生成 timetable 或直接写库；写操作只有 `approve` 后经 `CommandPort` 生效。
 
-## 2. 防偏护栏（代码级确定性）
+## 2. 防偏护栏（代码级确定性，集中于 `server/app/agent/guardrails.py`）
 
-- **模糊偏好强制软约束**：prompt 与工具契约要求「尽量/少排/别太累」等映射为 `hard=False` + weight，
-  并在答复中说明；Tier C C1 专门对抗该红线。
+- **模糊偏好强制软约束**：当用户输入含「尽量/少排点/不要太累/错开/优先/最好/别太多」等模糊信号
+  且无「必须/绝对/严禁/一定要/死活/硬性」等明确强制词时，代码层直接拦截任何 `hard=True` 规则提案，
+  返回 `GUARDRAIL_FUZZY_HARD_RULE` 结构化反馈并允许模型自纠重试；耗尽步数也绝不放行非法提案。
+  Prompt 仅保留高信噪比红线（受 ≤45 行/1500 字符硬预算约束），不重复工具 schema。
 - **硬规则保护**：`audit_proposal_warnings` 检测 proposals 对既有 `hard=True` 规则的删除/停用/降级，
   注入醒目 warnings；Tier C C2 验证冲突如实暴露、不静默删旧规则。
+- **裸奔提案兜底**：`propose_changes` 未携带同指纹沙箱结果时，运行时强制补跑 `dry_run_solve`。
+- **独立校验硬阻断**：`verifier_passed=False` 直接拦截，结构化违例返还模型自纠。
 - **高扰动预警**：沙箱 `dry_run` 相对于 current 版本生成 `ScheduleDiff`，`moved_ratio > 10%`
   或 `moved_count > 20` 触发 `churn_warning`，自动附加 warning；Tier C C3 验证。
 - **缺排透明**：INFEASIBLE/PARTIAL 必走 `diagnose_conflicts` 返回 `conflict_rule_ids/conflict_notes` 与
   `unplaced`，禁止静默删事件；Tier C C4 验证。
-- **独立校验门禁**：沙箱校验未通过拦截提案；落库前 `run_schedule` 再次独立校验。
+- **落库门禁**：`run_schedule` 再次独立校验，通过后才事务落库并切换 current。
 
 ## 3. 工具与规则约定
 
@@ -53,7 +57,7 @@ LLM 永远不直接生成 timetable 或直接写库；写操作只有 `approve` 
 
 ## 5. 评测与观测
 
-- 离线：`make eval`（A/B/C 三档，Tier C 走 `app.agent.eval_adapter` 挂真实 AgentRuntime +
+- 离线：`make eval`（A/B/C 三档，Tier C 走 `evals/agent_adapter.py` 挂真实 AgentRuntime +
   CP-SAT + 校验器 + 剧本 transport）。
 - 真模型：`make eval-live`（`--tiers C --live`，factory 使用生产 transport）。
 - 每次 Agent 回合返回 `tool_trace` 与 `proposal.warnings`，供审计与前端还原决策链路。

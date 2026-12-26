@@ -10,11 +10,15 @@ from dataclasses import replace
 from app.domain import (
     AvailabilityRule,
     CardinalityRule,
+    CourseId,
     Event,
+    EventId,
     EventSelector,
     PinRule,
     ResourceCapacityRule,
+    ResourcePoolId,
     Rule,
+    RuleId,
     SequenceRule,
     SlotSelector,
 )
@@ -37,22 +41,22 @@ TIER_A_CASE_IDS: tuple[str, ...] = (
     "A6_warm_start_local_adjust",
 )
 
-A2_PLAYGROUND_CAPACITY_RULE_ID = "a2_playground_capacity_3"
-A2_MORNING_CORE_RULE_ID = "a2_morning_core_cap_3"
-A2_SOFT_CORE_MORNING_RULE_ID = "a2_soft_core_prefer_morning"
-A2_SOFT_NO_MATH_AFTER_PE_RULE_ID = "a2_soft_no_math_after_pe"
+A2_PLAYGROUND_CAPACITY_RULE_ID = RuleId("a2_playground_capacity_3")
+A2_MORNING_CORE_RULE_ID = RuleId("a2_morning_core_cap_3")
+A2_SOFT_CORE_MORNING_RULE_ID = RuleId("a2_soft_core_prefer_morning")
+A2_SOFT_NO_MATH_AFTER_PE_RULE_ID = RuleId("a2_soft_no_math_after_pe")
 
-A3_UNAVAIL_RULE_ID = "a3_unavail_zhou_gong_full_week"
-A4_PIN_RULE_ID = "a4_pin_math_7_1_wed_p5"
-A4_UNAVAIL_RULE_ID = "a4_unavail_zhang_jianguo_wed_pm"
-A5_CAPACITY_RULE_ID = "a5_playground_capacity_3"
-A5_PIN_RULE_IDS: tuple[str, ...] = (
-    "a5_pin_pe_7_1_d2p3",
-    "a5_pin_pe_7_4_d2p3",
-    "a5_pin_pe_8_1_d2p3",
-    "a5_pin_pe_8_5_d2p3",
+A3_UNAVAIL_RULE_ID = RuleId("a3_unavail_zhou_gong_full_week")
+A4_PIN_RULE_ID = RuleId("a4_pin_math_7_1_wed_p5")
+A4_UNAVAIL_RULE_ID = RuleId("a4_unavail_zhang_jianguo_wed_pm")
+A5_CAPACITY_RULE_ID = RuleId("a5_playground_capacity_3")
+A5_PIN_RULE_IDS: tuple[RuleId, ...] = (
+    RuleId("a5_pin_pe_7_1_d2p3"),
+    RuleId("a5_pin_pe_7_4_d2p3"),
+    RuleId("a5_pin_pe_8_1_d2p3"),
+    RuleId("a5_pin_pe_8_5_d2p3"),
 )
-A6_UNAVAIL_RULE_ID = "a6_unavail_li_na_thu_am"
+A6_UNAVAIL_RULE_ID = RuleId("a6_unavail_li_na_thu_am")
 
 
 def build_a1_fixture() -> SchoolFixture:
@@ -66,7 +70,7 @@ def _a2_extra_rules() -> tuple[Rule, ...]:
             selector=EventSelector(course_shorts=("体育",)),
             capacity=3,
             demand_mode="class_count",
-            pool_id="playground",
+            pool_id=ResourcePoolId("playground"),
             hard=True,
             source="manual",
             note="操场同一时段最多容纳3个班同时上体育",
@@ -109,8 +113,8 @@ def _a2_extra_rules() -> tuple[Rule, ...]:
 def build_a2_fixture() -> SchoolFixture:
     base = build_school_20c()
     combined_event = Event(
-        id="ev_combined_pe_7_123",
-        course_id="co_7_pe",
+        id=EventId("ev_combined_pe_7_123"),
+        course_id=CourseId("co_7_pe"),
         course_name="七年级·体育",
         course_short="体育",
         grade="七年级",
@@ -121,11 +125,11 @@ def build_a2_fixture() -> SchoolFixture:
         ),
         teacher_ids=(teacher_id("赵敏"), teacher_id("高峰")),
         weekly_count=1,
-        resource_demands={"playground": 3},
+        resource_demands={ResourcePoolId("playground"): 3},
         tags=("combined", "pe"),
         note="七年级1-3班两师三班合班体育",
     )
-    replaced_pe_ids = {"ev_7_1_pe", "ev_7_2_pe", "ev_7_3_pe"}
+    replaced_pe_ids = {EventId("ev_7_1_pe"), EventId("ev_7_2_pe"), EventId("ev_7_3_pe")}
     events: list[Event] = []
     for event in base.events:
         if event.id in replaced_pe_ids:
@@ -155,7 +159,7 @@ def build_a4_fixture() -> SchoolFixture:
     rules: tuple[Rule, ...] = (
         PinRule(
             id=A4_PIN_RULE_ID,
-            selector=EventSelector(event_ids=("ev_7_1_math",)),
+            selector=EventSelector(event_ids=(EventId("ev_7_1_math"),)),
             day=3,
             period=5,
             hard=True,
@@ -182,16 +186,17 @@ def build_a5_fixture() -> SchoolFixture:
             selector=EventSelector(course_shorts=("体育",)),
             capacity=3,
             demand_mode="class_count",
-            pool_id="playground",
+            pool_id=ResourcePoolId("playground"),
             hard=True,
             source="manual",
             note="操场同时最多3个班",
         )
     ]
-    for event_id, rule_id in zip(
+    for event_id_raw, rule_id in zip(
         ("ev_7_1_pe", "ev_7_4_pe", "ev_8_1_pe", "ev_8_5_pe"),
         A5_PIN_RULE_IDS,
     ):
+        event_id = EventId(event_id_raw)
         pins.append(
             PinRule(
                 id=rule_id,
