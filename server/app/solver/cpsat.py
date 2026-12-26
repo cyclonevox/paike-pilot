@@ -1226,10 +1226,10 @@ def solve(
         seed=seed,
         custom_rules=custom_rules,
     )
-    if final_res.status == "INFEASIBLE":
-        return min_miss_res
-    if final_res.status in ("UNKNOWN", "MODEL_INVALID"):
+    if final_res.status == "MODEL_INVALID":
         return final_res
+    if final_res.status in ("INFEASIBLE", "UNKNOWN"):
+        return min_miss_res
 
     total_wall = time.perf_counter() - t_total
     merged_stats = SolveStats(
