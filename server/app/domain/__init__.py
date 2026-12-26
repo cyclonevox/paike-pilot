@@ -47,6 +47,7 @@ from .ports import (
     ToolCallRequest,
     ToolDefinition,
     VerifierPort,
+    unwrap_mutation_payload,
 )
 from .presets import (
     DEFAULT_CORE_COURSES,
@@ -133,4 +134,5 @@ __all__ = [
     "parse_rule",
     "parse_rules",
     "sanitize_validation_errors",
+    "unwrap_mutation_payload",
 ]

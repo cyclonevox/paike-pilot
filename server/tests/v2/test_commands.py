@@ -5,6 +5,7 @@ import json
 from types import SimpleNamespace
 
 import pytest
+from app.agent import apply_mutations_to_snapshot
 from app.commands import SQLiteCommandService
 from app.domain import (
     AgentSessionRecord,
@@ -692,6 +693,134 @@ def test_invalid_payload_errors_are_json_serializable(env):
     field_error = empty_field_error.value.details["errors"][0]
     assert set(field_error) == {"loc", "msg", "type"}
     assert "name" in field_error["msg"]
+
+
+def test_update_settings_mutation_merges_with_stored_settings(env):
+    env.cmd.update_settings(
+        Settings(days_per_week=4, periods_per_day=6, morning_periods=2)
+    )
+
+    env.cmd.apply_mutations([
+        Mutation(
+            op="update_settings",
+            payload={"periods_per_day": 7},
+            summary="只调整每天节数",
+        )
+    ])
+    assert env.q.get_settings() == Settings(
+        days_per_week=4, periods_per_day=7, morning_periods=2
+    )
+
+    env.cmd.apply_mutations([
+        Mutation(
+            op="update_settings",
+            payload={"settings": {"morning_periods": 3}},
+            summary="包装 payload 局部更新",
+        )
+    ])
+    assert env.q.get_settings() == Settings(
+        days_per_week=4, periods_per_day=7, morning_periods=3
+    )
+
+    with pytest.raises(DomainError) as exc:
+        env.cmd.apply_mutations([
+            Mutation(
+                op="update_settings",
+                payload={"periods_per_day": 2, "morning_periods": 3},
+                summary="非法组合",
+            )
+        ])
+    assert exc.value.code == "INVALID_PAYLOAD"
+    assert env.q.get_settings() == Settings(
+        days_per_week=4, periods_per_day=7, morning_periods=3
+    )
+
+
+def test_mutation_payload_wrapping_parity_between_dry_run_and_commit(env):
+    env.cmd.update_settings(
+        Settings(days_per_week=4, periods_per_day=6, morning_periods=2)
+    )
+    mutations = [
+        Mutation(
+            op="update_settings",
+            payload={"settings": {"periods_per_day": 7}},
+            summary="包装 settings",
+        ),
+        Mutation(
+            op="upsert_teacher",
+            payload={"teacher": {"id": "t_wrap", "name": "包装老师"}},
+            summary="包装 teacher",
+        ),
+        Mutation(
+            op="upsert_class",
+            payload={"class": {"id": "cl_wrap", "name": "包装1班", "grade": "七年级"}},
+            summary="包装 class",
+        ),
+        Mutation(
+            op="upsert_course",
+            payload={"course": {"id": "co_wrap", "name": "包装课", "grade": "七年级"}},
+            summary="包装 course",
+        ),
+        Mutation(
+            op="upsert_resource_pool",
+            payload={"resource_pool": {"id": "pool_wrap", "name": "包装操场", "capacity": 2}},
+            summary="包装 resource_pool",
+        ),
+        Mutation(
+            op="upsert_event",
+            payload={
+                "event": {
+                    "id": "ev_wrap",
+                    "course_id": "co_wrap",
+                    "class_ids": ["cl_wrap"],
+                    "teacher_ids": ["t_wrap"],
+                    "weekly_count": 1,
+                }
+            },
+            summary="包装 event",
+        ),
+        Mutation(
+            op="upsert_rule",
+            payload={"rule": {"id": "r_wrap", "kind": "availability"}},
+            summary="包装 rule",
+        ),
+    ]
+
+    snapshot = apply_mutations_to_snapshot(
+        settings=env.q.get_settings(),
+        teachers=env.q.list_teachers(),
+        classes=env.q.list_classes(),
+        courses=env.q.list_courses(),
+        resource_pools=env.q.list_resource_pools(),
+        events=env.q.list_events(),
+        rules=env.q.list_rules(),
+        mutations=mutations,
+    )
+    assert snapshot.settings == Settings(
+        days_per_week=4, periods_per_day=7, morning_periods=2
+    )
+    assert [t.id for t in snapshot.teachers] == ["t_wrap"]
+    assert [c.id for c in snapshot.classes] == ["cl_wrap"]
+    assert [c.id for c in snapshot.courses] == ["co_wrap"]
+    assert [p.id for p in snapshot.resource_pools] == ["pool_wrap"]
+    assert [e.id for e in snapshot.events] == ["ev_wrap"]
+    assert [r.id for r in snapshot.rules] == ["r_wrap"]
+
+    assert env.cmd.apply_mutations(mutations) == len(mutations)
+    assert env.q.get_settings() == snapshot.settings
+    assert env.q.list_teachers() == snapshot.teachers
+    assert env.q.list_classes() == snapshot.classes
+    assert env.q.list_courses() == snapshot.courses
+    assert env.q.list_resource_pools() == snapshot.resource_pools
+    persisted_events = env.q.list_events()
+    assert [
+        (e.id, e.course_id, e.class_ids, e.teacher_ids, e.weekly_count)
+        for e in persisted_events
+    ] == [
+        (e.id, e.course_id, e.class_ids, e.teacher_ids, e.weekly_count)
+        for e in snapshot.events
+    ]
+    assert env.q.list_rules() == snapshot.rules
 
 
 def test_save_and_get_agent_session(env):

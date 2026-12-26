@@ -38,6 +38,9 @@ LLM 永远不直接生成 timetable 或直接写库；写操作只有 `approve` 
   Tier-2 `custom` 仅预留契约。
 - `Mutation` 原子操作：`update_settings`、各实体 `upsert_*`/`delete_*`、
   `upsert_rule`/`toggle_rule`/`delete_rule`、`apply_presets`。
+  mutation `payload` 支持直接字段或单键包装（`settings`/`teacher`/`class`/`course`/
+  `resource_pool`/`event`/`rule`），沙箱 dry-run 与 approve 落库保持同一解包语义；
+  `update_settings` 支持只传部分字段，会与当前/已存 `Settings` 合并而不是回退默认值。
 - 新增/调整规则默认 `source="agent"`；不覆盖 preset 来源。
 - 变更以完整 Rule JSON 表示（含 id/kind/hard/weight/enabled/source/note 及规则字段）。
 

@@ -404,3 +404,165 @@ def test_master_import_rejects_oversized_upload(tmp_path: Path) -> None:
         body = response.json()
         assert body["code"] == "FILE_TOO_LARGE"
         assert body["details"]["max_bytes"] == MAX_MASTER_WORKBOOK_BYTES
+
+
+def test_validation_error_endpoints_are_json_safe(tmp_path: Path) -> None:
+    transport = ScriptedLLMTransport([
+        {
+            "tool": "dry_run_solve",
+            "arguments": {
+                "candidate_mutations": [{
+                    "op": "upsert_rule",
+                    "payload": {
+                        "rule": {
+                            "id": "r_bad_card",
+                            "kind": "cardinality",
+                            "group_by": "class",
+                        }
+                    },
+                    "summary": "缺 min_n/max_n",
+                }]
+            },
+        },
+        "规则参数不合法，无法试算。",
+    ])
+    bad_rule_mutation = [{
+        "op": "upsert_rule",
+        "payload": {
+            "rule": {
+                "id": "r_bad_card",
+                "kind": "cardinality",
+                "group_by": "class",
+            }
+        },
+        "summary": "缺 min_n/max_n",
+    }]
+    with TestClient(
+        create_app(tmp_path / "json_safety.db", llm_transport=transport)
+    ) as client:
+        created = client.post(
+            "/api/v2/rules",
+            json={"id": "   ", "kind": "availability"},
+        )
+        assert created.status_code == 422, created.text
+        assert created.json()["code"] == "INVALID_RULE"
+        assert set(created.json()["details"]["errors"][0]) == {"loc", "msg", "type"}
+
+        updated = client.put(
+            "/api/v2/rules/r_demo",
+            json={"kind": "availability", "slots": {"days": [9]}},
+        )
+        assert updated.status_code == 422, updated.text
+        assert updated.json()["code"] == "INVALID_RULE"
+        assert set(updated.json()["details"]["errors"][0]) == {"loc", "msg", "type"}
+
+        dry_run = client.post(
+            "/api/v2/schedule/dry-run",
+            json={"candidate_mutations": bad_rule_mutation},
+        )
+        assert dry_run.status_code == 422, dry_run.text
+        assert dry_run.json()["code"] == "INVALID_MUTATION"
+        assert set(dry_run.json()["details"]["errors"][0]) == {"loc", "msg", "type"}
+
+        diagnose = client.post(
+            "/api/v2/schedule/diagnose",
+            json={"candidate_mutations": bad_rule_mutation},
+        )
+        assert diagnose.status_code == 422, diagnose.text
+        assert diagnose.json()["code"] == "INVALID_MUTATION"
+        assert set(diagnose.json()["details"]["errors"][0]) == {"loc", "msg", "type"}
+
+        exported = client.get("/api/v2/io/master.xlsx")
+        assert exported.status_code == 200
+        workbook = load_workbook(io.BytesIO(exported.content))
+        workbook["Teachers"].append(["t_blank", "", ""])
+        buffer = io.BytesIO()
+        workbook.save(buffer)
+        bad_import = client.post(
+            "/api/v2/io/master.xlsx",
+            files={"file": ("bad.xlsx", buffer.getvalue(), XLSX_MIME)},
+        )
+        assert bad_import.status_code == 422, bad_import.text
+        assert bad_import.json()["code"] == "INVALID_EXCEL"
+        assert set(bad_import.json()["details"]["errors"][0]) == {"loc", "msg", "type"}
+
+        message = client.post(
+            "/api/v2/agent/sessions/sess_json/message",
+            json={"message": "改一下规则"},
+        )
+        assert message.status_code == 200, message.text
+        trace = message.json()["tool_trace"]
+        assert trace and trace[0]["ok"] is False
+        error = trace[0]["error"]
+        assert error["code"] == "INVALID_MUTATION"
+        assert set(error["details"]["errors"][0]) == {"loc", "msg", "type"}
+
+
+def test_agent_wrapped_mutation_payloads_work_from_dry_run_to_approve(
+    tmp_path: Path,
+) -> None:
+    proposal = {
+        "summary": "包装 payload 的变更提案",
+        "mutations": [
+            {
+                "op": "update_settings",
+                "payload": {"settings": {"periods_per_day": 7}},
+                "summary": "局部更新每天节数",
+            },
+            {
+                "op": "upsert_teacher",
+                "payload": {"teacher": {"id": "t_wrap", "name": "包装老师"}},
+                "summary": "新增包装老师",
+            },
+            {
+                "op": "upsert_rule",
+                "payload": {
+                    "rule": {
+                        "id": "r_wrap",
+                        "kind": "availability",
+                        "selector": {"teacher_ids": ["t1"]},
+                        "slots": {"days": [5], "periods": [6, 7]},
+                        "hard": False,
+                        "weight": 5,
+                        "enabled": True,
+                        "source": "agent",
+                        "note": "张老师周五最后两节尽量不排",
+                    }
+                },
+                "summary": "包装规则",
+            },
+        ],
+    }
+    transport = ScriptedLLMTransport([
+        {"tool": "propose_changes", "arguments": proposal},
+    ])
+    with TestClient(
+        create_app(tmp_path / "wrapped_e2e.db", llm_transport=transport)
+    ) as client:
+        _seed_roster_and_events(client)
+        message = client.post(
+            "/api/v2/agent/sessions/sess_wrap/message",
+            json={"message": "新增包装老师并加一条软规则"},
+        )
+        assert message.status_code == 200, message.text
+        turn = message.json()
+        assert turn["status"] == "waiting_approval"
+        assert turn["proposal"]["base_run_id"] is None
+
+        approved = client.post("/api/v2/agent/sessions/sess_wrap/approve")
+        assert approved.status_code == 200, approved.text
+        result = approved.json()
+        assert result["approved"] is True
+        assert result["applied_count"] == 3
+        assert result["run_id"] is not None
+        assert result["schedule_error"] is None
+
+        assert client.get("/api/v2/settings").json() == {
+            "days_per_week": 5,
+            "periods_per_day": 7,
+            "morning_periods": 4,
+        }
+        teachers = {t["id"]: t for t in client.get("/api/v2/teachers").json()}
+        assert teachers["t_wrap"]["name"] == "包装老师"
+        rules = {r["id"]: r for r in client.get("/api/v2/rules").json()}
+        assert rules["r_wrap"]["hard"] is False

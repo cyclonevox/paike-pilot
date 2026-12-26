@@ -5,6 +5,7 @@ Wave 2 parallel tracks (2A solver/verifier, 2B commands/queries/io, 2C agent,
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -88,6 +89,27 @@ class Mutation(_FrozenDTO):
     op: MutationOp
     payload: dict[str, Any] = Field(default_factory=dict)
     summary: str = ""
+
+
+_MUTATION_PAYLOAD_WRAPPERS: dict[str, str] = {
+    "update_settings": "settings",
+    "upsert_teacher": "teacher",
+    "upsert_class": "class",
+    "upsert_course": "course",
+    "upsert_resource_pool": "resource_pool",
+    "upsert_event": "event",
+    "upsert_rule": "rule",
+}
+
+
+def unwrap_mutation_payload(op: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+    """统一 mutation payload 解包语义：支持直接字段或单个包装键（如 rule/settings）。"""
+    key = _MUTATION_PAYLOAD_WRAPPERS.get(op)
+    if key and set(payload.keys()) == {key}:
+        wrapped = payload.get(key)
+        if isinstance(wrapped, Mapping):
+            return dict(wrapped)
+    return dict(payload)
 
 
 class DryRunReport(_FrozenDTO):

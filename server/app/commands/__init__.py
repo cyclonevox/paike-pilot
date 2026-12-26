@@ -30,6 +30,7 @@ from ..domain.ports import (
     ScheduleRunRecord,
     SolverPort,
     VerifierPort,
+    unwrap_mutation_payload,
 )
 from ..domain.rules import Rule
 from ..infra import connect_v2, get_settings, init_v2_db
@@ -194,30 +195,42 @@ class SQLiteCommandService:
         op = mutation.op
         payload = dict(mutation.payload)
         if op == "update_settings":
-            raw = payload.get("settings", payload)
-            self._update_settings_conn(conn, raw, op)
+            self._update_settings_conn(
+                conn, unwrap_mutation_payload(op, payload), op
+            )
         elif op == "upsert_teacher":
-            roster.upsert_teacher(conn, _parse_model(op, Teacher, payload))
+            roster.upsert_teacher(
+                conn, _parse_model(op, Teacher, unwrap_mutation_payload(op, payload))
+            )
         elif op == "delete_teacher":
             roster.delete_teacher(conn, _payload_get(op, payload, "id", "teacher_id"))
         elif op == "upsert_class":
-            roster.upsert_class(conn, _parse_model(op, ClassGroup, payload))
+            roster.upsert_class(
+                conn, _parse_model(op, ClassGroup, unwrap_mutation_payload(op, payload))
+            )
         elif op == "delete_class":
             roster.delete_class(conn, _payload_get(op, payload, "id", "class_id"))
         elif op == "upsert_course":
-            roster.upsert_course(conn, _parse_model(op, Course, payload))
+            roster.upsert_course(
+                conn, _parse_model(op, Course, unwrap_mutation_payload(op, payload))
+            )
         elif op == "delete_course":
             roster.delete_course(conn, _payload_get(op, payload, "id", "course_id"))
         elif op == "upsert_resource_pool":
-            roster.upsert_resource_pool(conn, _parse_model(op, ResourcePool, payload))
+            roster.upsert_resource_pool(
+                conn,
+                _parse_model(op, ResourcePool, unwrap_mutation_payload(op, payload)),
+            )
         elif op == "delete_resource_pool":
             roster.delete_resource_pool(conn, _payload_get(op, payload, "id", "pool_id"))
         elif op == "upsert_event":
-            roster.upsert_event(conn, _parse_model(op, Event, payload))
+            roster.upsert_event(
+                conn, _parse_model(op, Event, unwrap_mutation_payload(op, payload))
+            )
         elif op == "delete_event":
             roster.delete_event(conn, _payload_get(op, payload, "id", "event_id"))
         elif op == "upsert_rule":
-            rule_ops.upsert_rule(conn, payload.get("rule", payload))
+            rule_ops.upsert_rule(conn, unwrap_mutation_payload(op, payload))
         elif op == "toggle_rule":
             rule_id = _payload_get(op, payload, "id", "rule_id")
             if "enabled" not in payload:
@@ -235,8 +248,13 @@ class SQLiteCommandService:
             raise DomainError("INVALID_PAYLOAD", f"未知变更操作：{op}")
 
     def _update_settings_conn(self, conn, raw: Any, op: str) -> None:
+        merged = (
+            {**get_settings(conn).model_dump(), **raw}
+            if isinstance(raw, dict)
+            else raw
+        )
         try:
-            settings = Settings.model_validate(raw)
+            settings = Settings.model_validate(merged)
         except ValidationError as exc:
             raise _invalid_payload(
                 op, sanitize_validation_errors(exc.errors(include_context=False))

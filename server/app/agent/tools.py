@@ -43,6 +43,7 @@ from ..domain import (
     build_default_school_presets,
     dump_rule,
     parse_rule,
+    unwrap_mutation_payload,
 )
 
 MUTATION_OPS: tuple[str, ...] = tuple(get_args(MutationOp))
@@ -310,12 +311,6 @@ def mutation_fingerprint(mutations: Sequence[Mutation]) -> str:
     return json.dumps(canonical, ensure_ascii=False, sort_keys=True, default=str)
 
 
-def _unwrap_payload(payload: dict[str, Any], key: str) -> dict[str, Any]:
-    if set(payload.keys()) == {key} and isinstance(payload.get(key), dict):
-        return dict(payload[key])
-    return payload
-
-
 def _try_extract_id(payload: dict[str, Any], key: str) -> str | None:
     for field in (key, "id"):
         value = payload.get(field)
@@ -368,34 +363,38 @@ def apply_mutations_to_snapshot(
         payload = dict(mutation.payload or {})
         try:
             if op == "update_settings":
-                current_settings = Settings.model_validate(payload)
+                raw_settings = unwrap_mutation_payload(op, payload)
+                current_settings = Settings.model_validate({
+                    **current_settings.model_dump(),
+                    **raw_settings,
+                })
             elif op == "upsert_teacher":
-                teacher = Teacher.model_validate(_unwrap_payload(payload, "teacher"))
+                teacher = Teacher.model_validate(unwrap_mutation_payload(op, payload))
                 teacher_map[teacher.id] = teacher
             elif op == "delete_teacher":
                 _delete_from_map(teacher_map, payload, "teacher_id", "老师")
             elif op == "upsert_class":
-                class_group = ClassGroup.model_validate(_unwrap_payload(payload, "class"))
+                class_group = ClassGroup.model_validate(unwrap_mutation_payload(op, payload))
                 class_map[class_group.id] = class_group
             elif op == "delete_class":
                 _delete_from_map(class_map, payload, "class_id", "班级")
             elif op == "upsert_course":
-                course = Course.model_validate(_unwrap_payload(payload, "course"))
+                course = Course.model_validate(unwrap_mutation_payload(op, payload))
                 course_map[course.id] = course
             elif op == "delete_course":
                 _delete_from_map(course_map, payload, "course_id", "课程")
             elif op == "upsert_resource_pool":
-                pool = ResourcePool.model_validate(_unwrap_payload(payload, "resource_pool"))
+                pool = ResourcePool.model_validate(unwrap_mutation_payload(op, payload))
                 pool_map[pool.id] = pool
             elif op == "delete_resource_pool":
                 _delete_from_map(pool_map, payload, "pool_id", "资源池")
             elif op == "upsert_event":
-                event = Event.model_validate(_unwrap_payload(payload, "event"))
+                event = Event.model_validate(unwrap_mutation_payload(op, payload))
                 event_map[event.id] = event
             elif op == "delete_event":
                 _delete_from_map(event_map, payload, "event_id", "事件")
             elif op == "upsert_rule":
-                rule = parse_rule(_unwrap_payload(payload, "rule"))
+                rule = parse_rule(unwrap_mutation_payload(op, payload))
                 rule_map[rule.id] = rule
             elif op == "toggle_rule":
                 rule_id = RuleId(_extract_id(payload, "rule_id"))

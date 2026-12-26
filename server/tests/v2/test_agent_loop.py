@@ -1804,6 +1804,42 @@ def test_dry_run_explicit_base_run_id_and_missing_base_error():
     assert found["report"]["diff"] is not None
 
 
+def test_dry_run_update_settings_merges_with_current_settings_and_wrapper():
+    ports = MemoryPorts()
+    ports.seed_basic()
+    ports.settings = Settings(days_per_week=4, periods_per_day=6, morning_periods=2)
+    solver = StubSolver()
+    executor = ToolExecutor(ports, ports, solver, StubVerifier())
+
+    partial = executor.execute("dry_run_solve", {
+        "candidate_mutations": [{
+            "op": "update_settings",
+            "payload": {"periods_per_day": 7},
+            "summary": "只调整每天节数",
+        }],
+    })
+    assert partial["ok"] is True
+    assert solver.solve_calls[-1]["settings"] == Settings(
+        days_per_week=4, periods_per_day=7, morning_periods=2
+    )
+
+    wrapped = executor.execute("dry_run_solve", {
+        "candidate_mutations": [{
+            "op": "update_settings",
+            "payload": {"settings": {"periods_per_day": 8, "morning_periods": 3}},
+            "summary": "包装 settings 局部更新",
+        }],
+    })
+    assert wrapped["ok"] is True
+    assert solver.solve_calls[-1]["settings"] == Settings(
+        days_per_week=4, periods_per_day=8, morning_periods=3
+    )
+    assert ports.settings == Settings(
+        days_per_week=4, periods_per_day=6, morning_periods=2
+    )
+    assert ports.apply_calls == []
+
+
 # ---- 6. LLM 客户端与 Prompt ----
 
 
