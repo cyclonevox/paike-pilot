@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -23,7 +24,6 @@ from ..domain import (
     build_default_school_presets,
     dump_rule,
     parse_rule,
-    unwrap_mutation_payload,
 )
 from ..domain.semantics import (
     extract_target_id,
@@ -140,11 +140,19 @@ def _parse_rule_payload(payload: Mapping[str, Any]) -> Rule:
 
 
 def iter_rule_payloads(mutation: Mutation) -> list[dict[str, Any]]:
-    """从 mutation 中提取规则载荷（兼容直接字段与单个 rule 包装）。"""
+    """从 mutation 中提取规则载荷（兼容直接字段、单个 rule 包装与 rule_json）。"""
     if mutation.op != "upsert_rule":
         return []
-    source = unwrap_mutation_payload("upsert_rule", dict(mutation.payload or {}))
-    return [source]
+    payload = dict(mutation.payload or {})
+    if isinstance(payload.get("rule"), Mapping):
+        return [dict(payload["rule"])]
+    if isinstance(payload.get("rule_json"), str):
+        try:
+            parsed = json.loads(payload["rule_json"])
+        except json.JSONDecodeError:
+            return []
+        return [parsed] if isinstance(parsed, dict) else []
+    return [payload]
 
 
 def _validate_mutation_controls(

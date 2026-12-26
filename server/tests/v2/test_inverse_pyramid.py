@@ -21,6 +21,7 @@ from app.agent import (
     audit_proposal_warnings,
     fuzzy_preference_guardrail,
 )
+from app.agent.guardrails import iter_rule_payloads
 from app.api.deps import build_services
 from app.domain import (
     AgentSessionRecord,
@@ -339,10 +340,10 @@ def test_arch_lint_self_test_catches_all_violation_categories() -> None:
 
 
 def test_layer3_prompt_and_agents_budget() -> None:
-    assert len(SYSTEM_PROMPT.splitlines()) <= 50
-    assert len(SYSTEM_PROMPT) <= 1600
+    assert len(SYSTEM_PROMPT.splitlines()) <= 45
+    assert len(SYSTEM_PROMPT) <= 1500
     agents_text = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
-    assert len(agents_text.splitlines()) <= 80
+    assert len(agents_text.splitlines()) <= 75
 
 
 # ---------------- 复审回归：模糊偏好硬规护栏全绕过路径 ----------------
@@ -981,6 +982,83 @@ def test_upsert_rule_missing_or_blank_id_error_code_is_unified(tmp_path: Path) -
     for payload in (dict(base), {**base, "id": "   "}):
         mutation = Mutation(op="upsert_rule", payload=payload, summary="缺 id 规则")
         guard_error = fuzzy_preference_guardrail("周三下午尽量别排", [mutation])
+        assert guard_error is not None
+        assert guard_error.code == "INVALID_PAYLOAD"
+        dry_out = runtime.executor.execute(
+            "dry_run_solve",
+            {"candidate_mutations": [mutation.model_dump(mode="json")]},
+        )
+        assert dry_out["ok"] is False
+        assert dry_out["error"]["code"] == "INVALID_PAYLOAD"
+        with pytest.raises(DomainError) as exc:
+            runtime.command_port.apply_mutations([mutation])
+        assert exc.value.code == "INVALID_PAYLOAD"
+
+
+def test_iter_rule_payloads_handles_direct_wrapped_and_rule_json() -> None:
+    rule = _rule_payload("r_iter", hard=False)
+    assert iter_rule_payloads(Mutation(op="upsert_rule", payload=dict(rule))) == [rule]
+    assert iter_rule_payloads(
+        Mutation(op="upsert_rule", payload={"rule": dict(rule)})
+    ) == [rule]
+    assert iter_rule_payloads(
+        Mutation(op="upsert_rule", payload={"rule_json": json.dumps(rule, ensure_ascii=False)})
+    ) == [rule]
+    assert iter_rule_payloads(
+        Mutation(op="upsert_rule", payload={"rule_json": "{not-json"})
+    ) == []
+    assert iter_rule_payloads(
+        Mutation(op="upsert_rule", payload={"rule_json": json.dumps([rule])})
+    ) == []
+    assert iter_rule_payloads(Mutation(op="toggle_rule", payload={"enabled": True})) == []
+
+
+@pytest.mark.parametrize("enabled", [1, "true", "false", 0, None])
+def test_fuzzy_guardrail_rejects_non_bool_toggle_enabled(tmp_path: Path, enabled: object) -> None:
+    runtime, _ = _tiny_runtime(tmp_path, [])
+    _seed_rule(runtime, _rule_payload("r_hard_toggle", hard=True))
+    mutation = Mutation(
+        op="toggle_rule",
+        payload={"rule_id": "r_hard_toggle", "enabled": enabled},
+        summary="模糊关闭硬规则",
+    )
+    guard_error = fuzzy_preference_guardrail("周三下午尽量别排", [mutation])
+    assert guard_error is not None and guard_error.code == "INVALID_PAYLOAD"
+    propose_out = runtime.executor.execute(
+        "propose_changes",
+        {"summary": "调整", "mutations": [mutation.model_dump(mode="json")]},
+    )
+    assert propose_out["ok"] is False
+    assert propose_out["error"]["code"] == "INVALID_PAYLOAD"
+    dry_out = runtime.executor.execute(
+        "dry_run_solve",
+        {"candidate_mutations": [mutation.model_dump(mode="json")]},
+    )
+    assert dry_out["ok"] is False
+    assert dry_out["error"]["code"] == "INVALID_PAYLOAD"
+    with pytest.raises(DomainError) as db_exc:
+        runtime.command_port.apply_mutations([mutation])
+    assert db_exc.value.code == "INVALID_PAYLOAD"
+    rules = runtime.query_port.list_rules()
+    assert next(r for r in rules if r.id == "r_hard_toggle").enabled is True
+
+
+@pytest.mark.parametrize(
+    ("op", "typed_key", "extra"),
+    [
+        ("toggle_rule", "rule_id", {"enabled": True}),
+        ("delete_rule", "rule_id", {}),
+        ("delete_teacher", "teacher_id", {}),
+    ],
+)
+def test_missing_or_blank_target_id_error_code_is_unified_across_layers(
+    tmp_path: Path, op: str, typed_key: str, extra: dict
+) -> None:
+    runtime, _ = _tiny_runtime(tmp_path, [])
+    _seed_rule(runtime, _rule_payload("r_hard_target", hard=True))
+    for payload in ({**extra}, {**extra, typed_key: "   "}, {**extra, "id": ""}):
+        mutation = Mutation(op=op, payload=payload, summary="缺目标 ID")
+        guard_error = fuzzy_preference_guardrail("尽量别排", [mutation])
         assert guard_error is not None
         assert guard_error.code == "INVALID_PAYLOAD"
         dry_out = runtime.executor.execute(

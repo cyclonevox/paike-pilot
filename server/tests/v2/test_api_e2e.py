@@ -5,6 +5,7 @@ import io
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 
 import pytest
 from app.agent import ScriptedLLMTransport
@@ -364,15 +365,14 @@ def test_settings_partial_update_merges_atomically(
         }
 
         services = app.state.services
-        original_get = services.query.get_settings
+        original_merge = services.command.merge_settings
         barrier = threading.Barrier(2, timeout=2)
 
-        def synchronized_get():
-            settings = original_get()
+        def synchronized_merge(patch: dict[str, Any]) -> Any:
             barrier.wait()
-            return settings
+            return original_merge(patch)
 
-        monkeypatch.setattr(services.query, "get_settings", synchronized_get)
+        monkeypatch.setattr(services.command, "merge_settings", synchronized_merge)
         with ThreadPoolExecutor(max_workers=2) as pool:
             prepare_future = pool.submit(
                 roster_api.update_settings, {"days_per_week": 6}, services
@@ -382,7 +382,6 @@ def test_settings_partial_update_merges_atomically(
             )
             assert prepare_future.result(timeout=5)["days_per_week"] == 6
             assert partial_future.result(timeout=5)["morning_periods"] == 2
-        monkeypatch.setattr(services.query, "get_settings", original_get)
         assert client.get("/api/v2/settings").json() == {
             "days_per_week": 6,
             "periods_per_day": 6,

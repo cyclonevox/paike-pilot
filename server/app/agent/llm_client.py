@@ -191,10 +191,8 @@ class OpenAICompatibleTransport:
             or base_url is None
             or model is None
             or timeout_sec is None
-            or reasoning_effort is None
         ):
-            # 所有未显式传入的字段（含 reasoning_effort）统一回落到
-            # resolve_llm_config() 的默认解析语义；显式 "" 仍表示关闭 effort。
+            # 未显式传入的连接字段回落到 resolve_llm_config() 默认值。
             resolved = resolve_llm_config()
         self.api_key = api_key if api_key is not None else (resolved.api_key if resolved else "")
         self.base_url = (base_url if base_url is not None else (
@@ -206,12 +204,6 @@ class OpenAICompatibleTransport:
         self.timeout_sec = float(
             timeout_sec if timeout_sec is not None else (resolved.timeout_sec if resolved else 60.0)
         )
-        raw_effort = (
-            reasoning_effort
-            if reasoning_effort is not None
-            else (resolved.reasoning_effort if resolved else "")
-        )
-        self.reasoning_effort = raw_effort.strip()
         style_env = app_config.env_first("PAIKE_LLM_API_STYLE", "LLM_API_STYLE").lower()
         if api_style in ("chat", "responses"):
             self.api_style: ApiStyle = api_style  # type: ignore[assignment]
@@ -219,6 +211,13 @@ class OpenAICompatibleTransport:
             self.api_style = style_env  # type: ignore[assignment]
         else:
             self.api_style = detect_api_style(self.model, self.base_url)
+        if reasoning_effort is not None:
+            raw_effort = reasoning_effort
+        else:
+            raw_effort = app_config.env_first("LLM_REASONING_EFFORT")
+            if not raw_effort and self.api_style == "responses":
+                raw_effort = "xhigh"
+        self.reasoning_effort = raw_effort.strip()
         self._http = http_client if http_client is not None else httpx.Client()
 
     def _endpoint(self, suffix: str) -> str:

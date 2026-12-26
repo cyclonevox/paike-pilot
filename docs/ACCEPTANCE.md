@@ -83,6 +83,8 @@
 - `test_api_e2e.py`：FastAPI TestClient 全链路与错误响应契约。
 - `test_inverse_pyramid.py`：倒三角四层防退化（非法状态拦截、模糊偏好护栏、
   arch_lint 仓库 0 违规与自检、Prompt/AGENTS 预算）。
+- `test_sandbox_parity.py`：沙箱试算与落库对拍、目标 ID 冲突与严格布尔、
+  Pin 越界防护、规则冲突诊断与 API 严格校验。
 
 ## 4. 真模型联测（可选）
 

@@ -1026,6 +1026,12 @@ def test_hard_block_partial_mode_infeasible_when_teacher_fully_blocked():
     assert res.status == "INFEASIBLE"
     assert res.placements == []
     assert res.unplaced == []
+    strict = solve(
+        [ev], [block, blocked], settings, allow_partial=False, time_limit_sec=5
+    )
+    assert strict.status == "INFEASIBLE"
+    assert strict.placements == []
+    assert strict.unplaced == []
 
     # Verifier 对同一硬连堂边界判 hard 违例，保证不会静默产出违反 INV-9 的 PARTIAL。
     rep = verify_schedule(

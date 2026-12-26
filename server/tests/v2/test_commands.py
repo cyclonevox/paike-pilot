@@ -311,6 +311,11 @@ def test_rules_upsert_toggle_delete_and_strict_validation(env):
     assert toggled.enabled is False
     assert env.q.list_rules(enabled=False) == [toggled]
     assert env.q.list_rules(enabled=True) == []
+    for invalid in ("false", 1, 0, None):
+        with pytest.raises(DomainError) as bad_toggle:
+            env.cmd.toggle_rule("r_avail", enabled=invalid)  # type: ignore[arg-type]
+        assert bad_toggle.value.code == "INVALID_PAYLOAD"
+    assert env.q.list_rules(enabled=False) == [toggled]
 
     with pytest.raises(DomainError) as exc:
         env.cmd.upsert_rule({"id": "bad", "kind": "cardinality", "group_by": "class"})
