@@ -1,45 +1,31 @@
 # 部署
 
-## 仓库可见性
-本仓库默认 **private**。
-
-## 本地质量门禁（与 CI 对齐）
+## 本地门禁（与 CI 对齐）
 
 ```bash
-make setup          # 依赖（含 ruff）
-make lint           # Python ruff
-make test           # pytest + 校验器自检
-make acceptance     # 完整验收
-make ci             # lint + test
+make setup        # 仅安装到 server/.venv
+make lint         # ruff + mypy(server/app evals) + arch_lint(含 --self-test)
+make test         # pytest server/tests/v2
+make eval         # 三档离线评测 A/B/C
+make acceptance   # 一键离线验收
 ```
 
 ## Docker：API
 
 ```bash
-docker compose up --build
-# API http://localhost:8000/docs
-```
-
-数据卷：`paike-data`（SQLite）。可选把本机 `~/.local/share/opencode` 挂进容器以复用 Zen/Go Key；
-或在项目根 `.env` / compose 环境变量里设 `DEEPSEEK_API_KEY`。
-
-镜像内同时放入 `server/` 与 `harness/`：落库前 `verify_effects` + `verify_timetable` 双校验。
-
-常用：
-
-```bash
-make docker-up
+make docker-up    # docker compose up --build -d → http://localhost:8000/docs
 make docker-logs
 make docker-down
 ```
 
-## 打包产物
-
-| 目标 | 命令 | 产物 |
-|------|------|------|
-| API 镜像 | `docker compose build api` | `paike-pilot-api:local` |
-
-本期无 H5 / APK / 小程序打包。
+- 镜像构建上下文为仓库根，见 `docker/server/Dockerfile`（拷贝 `server/` 与 `evals/`，Python 3.12）。
+- 数据卷 `paike-data` 挂载 `/data`（`PAIKE_DATA_DIR`），SQLite 文件为 `/data/paike_v2.db`。
+- 健康检查：`GET /healthz`。
+- 可选挂载本机 `~/.local/share/opencode` 复用 Zen/Go 凭据，或通过 compose 环境变量提供 `PAIKE_LLM_API_KEY`。
 
 ## GitHub Actions
-- `CI`：push/PR → lint、pytest、Docker API 镜像构建（不推送 registry）
+
+CI 在 push/PR 时执行：Python 3.12 安装依赖 → `ruff check server evals` →
+`mypy server/app evals` → `scripts/arch_lint.py`（含 `--self-test`）→
+`pytest server/tests/v2 -q` → verifier `--self-test` → `evals.runner --tiers A,B,C`（离线）→
+`docker build`（不推送 registry）。

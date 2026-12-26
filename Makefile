@@ -1,4 +1,4 @@
-# paike-pilot 本地常用入口（与 CI 对齐）
+# paike-pilot v2 本地入口（与 CI 对齐）
 # 用法：make help
 SHELL := /bin/bash
 .DEFAULT_GOAL := help
@@ -6,28 +6,46 @@ SHELL := /bin/bash
 PY := server/.venv/bin/python
 PIP := server/.venv/bin/pip
 RUFF := server/.venv/bin/ruff
+MYPY := server/.venv/bin/mypy
 COMPOSE := docker compose
+EVAL_ENV := PYTHONPATH=server:.
 
-.PHONY: help setup lint test acceptance docker-build docker-up docker-down docker-logs ci
+.PHONY: help setup lint arch-lint test eval eval-live acceptance run docker-build docker-up docker-down docker-logs ci
 
 help: ## 显示可用目标
 	@grep -E '^[a-zA-Z_-]+:.*?##' $(MAKEFILE_LIST) | awk 'BEGIN{FS=":.*?## "}; {printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}'
 
-setup: ## 安装/补齐本地 Python 依赖
+setup: ## 安装/补齐本地 Python 依赖（仅 server/.venv）
 	@test -x $(PY) || python3 -m venv server/.venv
 	$(PIP) install -q -r server/requirements.txt
 
-lint: ## 本地 lint（ruff）
+lint: ## Layer-2 门禁：ruff + mypy + arch_lint（含 --self-test）
 	@test -x $(RUFF) || $(PIP) install -q ruff
-	$(RUFF) check server harness
+	@test -x $(MYPY) || $(PIP) install -q "mypy>=1.11"
+	$(RUFF) check server evals
+	$(MYPY) server/app evals
+	$(PY) scripts/arch_lint.py
+	$(PY) scripts/arch_lint.py --self-test
 	@echo "lint OK"
 
-test: ## 后端+harness 测试（不含 live LLM，对齐 CI）
-	$(PY) -m pytest server/tests harness -q
-	$(PY) harness/verify_timetable.py --self-test
+arch-lint: ## 架构边界与倒三角预算静态门禁
+	$(PY) scripts/arch_lint.py
+	$(PY) scripts/arch_lint.py --self-test
 
-acceptance: ## 完整验收；本地含 Luna live e2e，CI 不含
-	harness/run_acceptance.sh
+test: ## v2 单元/集成测试（离线）
+	$(PY) -m pytest server/tests/v2 -v
+
+eval: ## 三档离线评测（A 20班 / B 18班5轮微调 / C 防偏对抗）
+	$(EVAL_ENV) $(PY) -m evals.runner --tiers A,B,C
+
+eval-live: ## Tier C 真模型联测（需 OpenCode 或显式 API Key）
+	$(EVAL_ENV) $(PY) -m evals.runner --mode agent --tiers C --live
+
+acceptance: ## 一键离线验收：lint + pytest + verifier 自检 + 三档评测
+	bash evals/run_acceptance.sh
+
+run: ## 开发启动 API（:8000，文档 /docs）
+	$(EVAL_ENV) $(PY) server/run.py
 
 docker-build: ## 构建 API 镜像
 	$(COMPOSE) build
