@@ -1275,6 +1275,33 @@ def test_infeasible_or_unplaced_triggers_diagnose_and_surfaces_conflicts(
     assert "r_hard_existing" in dry_payload["report"]["conflict_notes"]
 
 
+@pytest.mark.parametrize("status", ["UNKNOWN", "MODEL_INVALID"])
+def test_dry_run_unknown_or_model_invalid_reports_verifier_not_passed(
+    status: str,
+) -> None:
+    ports = MemoryPorts()
+    ports.seed_basic()
+    solver = StubSolver()
+    solver.force_result = SolveResult(
+        status=status,
+        placements=[],
+        unplaced=[],
+        soft_penalties=[],
+        total_soft_penalty=0,
+        stats=SolveStats(status=status, wall_time_sec=0.01),
+        conflict_rule_ids=[],
+    )
+    runtime, _, _, _ = make_runtime(ports, [], solver=solver)
+    outcome = runtime.executor.execute(
+        "dry_run_solve",
+        {"candidate_mutations": [upsert_rule_mutation("r_extra_soft", hard=False)]},
+    )
+    assert outcome["ok"] is True
+    report = outcome["report"]
+    assert report["status"] == status
+    assert report["verifier_passed"] is False
+
+
 def _bad_hard_rule_violation(
     *,
     events: list[Event],

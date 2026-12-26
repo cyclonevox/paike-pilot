@@ -1117,5 +1117,5 @@ def test_api_run_and_dry_run_passthrough_unknown_and_model_invalid(
             report = dry_resp.json()["report"]
             assert report["status"] == status
             assert report["feasible"] is False
-            assert report["verifier_passed"] is True
+            assert report["verifier_passed"] is False
             assert report["conflict_rule_ids"] == []

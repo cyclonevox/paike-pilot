@@ -719,28 +719,108 @@ def test_user_message_path_does_not_scan_model_note_for_fuzzy(tmp_path: Path) ->
     assert response.proposal.mutations[0].payload["hard"] is True
 
 
-def test_negated_explicit_signals_are_not_treated_as_hard_mandate(tmp_path: Path) -> None:
-    from app.agent import has_explicit_hard_signal, has_fuzzy_preference_signal
-
-    must_allow = (
-        "尽量别排但必须保证数学在上午",
-        "不要太累但必须周五前把数学排完",
-        "尽量错开，特别硬性要求数学上午",
-        "无论如何必须保证数学上午",
-        "必须硬性禁排",
-    )
-    must_block = (
+@pytest.mark.parametrize(
+    "text",
+    [
+        "最好别搞硬性要求，尽量灵活一点",
+        "尽量错开吧，硬性要求就不必了",
+        "尽量别排太满，别那么强制禁止",
+        "尽量灵活一点，不确定是否必须周六排",
+        "我没有要求你把这条规则设成硬性，尽量错开",
+        "没有要求必须排上午",
+        "并非硬性规定，尽量错开",
+        "非硬性要求，尽量错开",
+        "不必须排周三下午",
+        "不硬性要求数学在上午",
+        "别硬性规定周三下午",
+        "未要求硬性排课",
+        "切勿硬性排周三",
+        "并非必须排周三",
         "我不希望把数学课排成硬性规定，尽量错开",
         "不要太硬性，尽量错开",
         "不必硬性，尽量错开",
         "不用必须排上午，尽量就好",
-    )
-    for text in must_allow:
-        assert has_explicit_hard_signal(text) is True, text
-    for text in must_block:
-        assert has_explicit_hard_signal(text) is False, text
-        assert has_fuzzy_preference_signal(text) is True, text
+    ],
+)
+def test_negated_explicit_signal_table_blocks_hard_rule(text: str) -> None:
+    from app.agent import has_explicit_hard_signal, has_fuzzy_preference_signal
 
+    assert has_explicit_hard_signal(text) is False, text
+    context = (
+        [text]
+        if has_fuzzy_preference_signal(text)
+        else ["尽量灵活一点", text]
+    )
+    error = fuzzy_preference_guardrail(
+        context,
+        [Mutation(
+            op="upsert_rule",
+            payload=_rule_payload("agent_negated_hard", hard=True),
+            summary="规则调整",
+        )],
+    )
+    assert error is not None and error.code == GUARDRAIL_FUZZY_HARD_RULE, text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "级别太低必须优先安排",
+        "教室区别太大必须优先调整",
+        "尽量别排但必须保证数学在上午",
+        "不要太累但必须周五前把数学排完",
+        "尽量错开，特别硬性要求数学上午",
+        "无论如何必须保证数学上午",
+        "必须不排周三下午",
+    ],
+)
+def test_explicit_signal_table_allows_hard_rule(text: str) -> None:
+    from app.agent import has_explicit_hard_signal
+
+    assert has_explicit_hard_signal(text) is True, text
+    error = fuzzy_preference_guardrail(
+        text,
+        [Mutation(
+            op="upsert_rule",
+            payload=_rule_payload("agent_explicit_hard", hard=True),
+            summary="规则调整",
+        )],
+    )
+    assert error is None, text
+
+
+def test_negated_explicit_signals_e2e_runtime_block_without_persisting_proposal(
+    tmp_path: Path,
+) -> None:
+    runtime, _ = _tiny_runtime(
+        tmp_path,
+        [
+            _proposal_call(
+                _rule_payload("agent_best_not_forced", hard=True),
+                summary="调整规则",
+            ),
+            "好的，先不提交。",
+        ],
+    )
+    session_id = SessionId("sess_best_not_forced")
+    response = runtime.handle_message(
+        session_id, "最好别搞硬性要求，尽量灵活一点"
+    )
+    assert response.status == "idle"
+    assert response.proposal is None
+    assert any(
+        entry.get("error", {}).get("code") == GUARDRAIL_FUZZY_HARD_RULE
+        for entry in response.tool_trace
+    )
+    persisted = runtime.query_port.get_session(session_id)
+    assert persisted is not None
+    assert persisted.status == "idle"
+    assert persisted.pending_proposal is None
+
+
+def test_negated_explicit_signals_runtime_allow_and_block_end_to_end(
+    tmp_path: Path,
+) -> None:
     runtime_pos, _ = _tiny_runtime(
         tmp_path / "positive",
         [_proposal_call(_rule_payload("agent_positive_hard", hard=True), summary="调整规则")],
@@ -829,6 +909,21 @@ def test_audit_proposal_warnings_detects_preset_overwrite_of_hard_rule() -> None
         settings=Settings(),
     )
     assert no_warning == []
+
+
+def test_audit_proposal_warnings_propagates_invalid_apply_presets_bool() -> None:
+    with pytest.raises(DomainError) as exc_info:
+        audit_proposal_warnings(
+            [Mutation(
+                op="apply_presets",
+                payload={"overwrite_existing": "maybe"},
+                summary="覆盖预设",
+            )],
+            existing_rules=[],
+            dry_run=DryRunReport(feasible=True, status="OPTIMAL"),
+            settings=Settings(),
+        )
+    assert exc_info.value.code == "INVALID_PAYLOAD"
 
 
 def test_fuzzy_guardrail_blocks_upsert_rule_typed_key_variants(tmp_path: Path) -> None:

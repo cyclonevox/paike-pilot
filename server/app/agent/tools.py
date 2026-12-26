@@ -910,6 +910,7 @@ class ToolExecutor:
                 recomputed_soft_penalty=0,
                 checked_rules=sum(1 for rule in state.rules if rule.enabled),
             )
+            verifier_passed = result.status not in ("UNKNOWN", "MODEL_INVALID")
         else:
             try:
                 verify_report = self.verifier_port.verify_schedule(
@@ -923,6 +924,7 @@ class ToolExecutor:
                 raise
             except Exception as exc:
                 raise DomainError("VERIFIER_ERROR", f"沙箱独立校验失败：{exc}") from exc
+            verifier_passed = verify_report.passed
 
         conflict_rule_ids: list[str] = []
 
@@ -980,7 +982,7 @@ class ToolExecutor:
             soft_penalty_delta=soft_penalty_delta,
             diff=diff,
             churn_warning=bool(diff.churn_warning) if diff is not None else False,
-            verifier_passed=verify_report.passed,
+            verifier_passed=verifier_passed,
             verifier_violations=list(verify_report.violations),
             wall_time_sec=result.stats.wall_time_sec if result.stats is not None else 0.0,
         )

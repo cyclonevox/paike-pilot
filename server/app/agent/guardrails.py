@@ -68,37 +68,21 @@ EXPLICIT_HARD_SIGNALS: tuple[str, ...] = (
 _CLAUSE_SPLIT_RE = re.compile(
     r"[，,。；;！？!?、\n]|但是|不过|可是|而是|然而|并且|同时|而且|但"
 )
-_NEGATION_PHRASES: tuple[str, ...] = (
-    "不要",
-    "不必",
-    "不用",
-    "无需",
-    "无须",
-    "没必要",
-    "没有必要",
-    "不要求",
-    "不希望",
-    "不想",
-    "不愿",
-    "不需要",
-    "不准",
-    "不得",
-    "不能",
-    "不许",
-    "不是",
-    "不做硬性",
-    "不做",
-    "不必须",
-    "不硬性",
-    "不太",
-    "别把",
-    "别设",
-    "别排成",
-    "别太",
-    "别用",
-    "别硬性",
-    "别做",
-    "非硬性",
+_ADJACENT_NEGATION_RE = re.compile(
+    r"(?:[不非未没勿莫无]|(?<![级类区特分个识性差告])别)$"
+)
+_NEGATION_CONTEXT_RE = re.compile(
+    r"没有|并非|不是|不要|不必|不用|无需|无须|不得|不准|不能|不许|"
+    r"不要求|不需要|不希望|不想|不愿|不确定|不管|绝不|切勿|未要求|未必|"
+    r"没要求|没必要|千万别|最好别|"
+    r"(?<![级类区特分个识性差告])"
+    r"(?:别搞|别那么|别这么|别太|别用|别设|别做|别排成|别当成|别要求|别再)"
+)
+_POST_NEGATION_RE = re.compile(
+    r"^(?:要求|规定|限制|约束|条件|规则|指标|安排)?(?:的)?(?:话)?"
+    r"(?:就|也|都|倒|还是|先|可以)?"
+    r"(?:不必|不需要|不用|不要|算了|不作要求|不做要求|没必要|无须|无需|免了|"
+    r"非必需|不强制)"
 )
 
 DryRunCache = dict[str, tuple[DryRunReport, RunId | None]]
@@ -138,10 +122,16 @@ def has_explicit_hard_signal(user_message: str) -> bool:
                 idx = clause.find(signal, start)
                 if idx == -1:
                     break
+                end = idx + len(signal)
                 prefix = clause[:idx]
-                if not any(phrase in prefix for phrase in _NEGATION_PHRASES):
+                negated = (
+                    _ADJACENT_NEGATION_RE.search(prefix) is not None
+                    or _NEGATION_CONTEXT_RE.search(prefix) is not None
+                    or _POST_NEGATION_RE.match(clause[end:]) is not None
+                )
+                if not negated:
                     return True
-                start = idx + len(signal)
+                start = end
     return False
 
 
@@ -399,12 +389,9 @@ def audit_proposal_warnings(
             elif dump_rule(new_rule) != dump_rule(existing):
                 hard_actions[new_rule.id] = "修改"
         elif mutation.op == "apply_presets":
-            try:
-                overwrite = parse_strict_bool(
-                    payload, "overwrite_existing", required=False, default=False
-                )
-            except DomainError:
-                continue
+            overwrite = parse_strict_bool(
+                payload, "overwrite_existing", required=False, default=False
+            )
             if not overwrite:
                 continue
             presets = {

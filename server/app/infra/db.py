@@ -7,6 +7,7 @@ many-to-many tables (`event_classes`, `event_teachers`) enforce FK cascades.
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -130,7 +131,67 @@ CREATE TABLE IF NOT EXISTS agent_sessions (
   guardrail_cursor INTEGER NOT NULL DEFAULT 0,
   updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
 );
+
+CREATE TABLE IF NOT EXISTS schema_migrations (
+  name TEXT PRIMARY KEY,
+  applied_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+);
 """
+
+GUARDRAIL_CURSOR_BACKFILL_MIGRATION = "guardrail_cursor_backfill_v1"
+_LEGACY_REJECT_BOUNDARY_RE = re.compile(r"^【已拒绝提案】\S+（.*）。拒绝理由：")
+_LEGACY_REJECT_ASSISTANT_PREFIX = "已拒绝提案「"
+_LEGACY_APPROVED_PREFIX = "【提案已批准】"
+
+
+def _legacy_guardrail_boundary(messages: list[Any]) -> int:
+    """Return cursor after the last strictly paired legacy approval/reject boundary."""
+    boundary = 0
+    idx = 0
+    while idx < len(messages):
+        message = messages[idx]
+        if not isinstance(message, dict):
+            idx += 1
+            continue
+        role = message.get("role")
+        content = str(message.get("content") or "")
+        if role == "user" and _LEGACY_REJECT_BOUNDARY_RE.match(content):
+            next_message = messages[idx + 1] if idx + 1 < len(messages) else None
+            if (
+                isinstance(next_message, dict)
+                and next_message.get("role") == "assistant"
+                and str(next_message.get("content") or "").startswith(
+                    _LEGACY_REJECT_ASSISTANT_PREFIX
+                )
+            ):
+                boundary = idx + 2
+                idx += 2
+                continue
+        elif role == "assistant" and content.startswith(_LEGACY_APPROVED_PREFIX):
+            boundary = idx + 1
+        idx += 1
+    return boundary
+
+
+def _backfill_guardrail_cursors(conn: sqlite3.Connection) -> None:
+    rows = conn.execute(
+        "SELECT session_id, messages_json, guardrail_cursor FROM agent_sessions"
+    ).fetchall()
+    for row in rows:
+        try:
+            messages = json.loads(row["messages_json"] or "[]")
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if not isinstance(messages, list):
+            continue
+        boundary = _legacy_guardrail_boundary(messages)
+        if boundary > 0:
+            conn.execute(
+                "UPDATE agent_sessions "
+                "SET guardrail_cursor = MAX(guardrail_cursor, ?) "
+                "WHERE session_id = ?",
+                (boundary, row["session_id"]),
+            )
 
 
 def _open_connection(db_path: Path | str | None = None) -> sqlite3.Connection:
@@ -148,6 +209,13 @@ def _open_connection(db_path: Path | str | None = None) -> sqlite3.Connection:
 def init_v2_db(db_path: Path | str | None = None) -> None:
     """Create all v2 tables and seed default Settings idempotently."""
     with connect_v2(db_path) as conn:
+        existing_tables = {
+            row["name"]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
+        fresh_sessions_table = "agent_sessions" not in existing_tables
         conn.executescript(V2_SCHEMA)
         session_columns = {
             row["name"]
@@ -158,34 +226,18 @@ def init_v2_db(db_path: Path | str | None = None) -> None:
                 "ALTER TABLE agent_sessions "
                 "ADD COLUMN guardrail_cursor INTEGER NOT NULL DEFAULT 0"
             )
-            # One-time legacy backfill: advance cursor past old approval/reject
-            # boundaries; sessions without any boundary stay at 0.
-            legacy_rows = conn.execute(
-                "SELECT session_id, messages_json FROM agent_sessions"
-            ).fetchall()
-            for row in legacy_rows:
-                try:
-                    messages = json.loads(row["messages_json"] or "[]")
-                except (json.JSONDecodeError, TypeError):
-                    continue
-                if not isinstance(messages, list):
-                    continue
-                boundary = -1
-                for idx, message in enumerate(messages):
-                    if not isinstance(message, dict):
-                        continue
-                    role = message.get("role")
-                    content = str(message.get("content") or "")
-                    if role == "assistant" and content.startswith("【提案已批准】"):
-                        boundary = idx
-                    elif role == "user" and content.startswith("【已拒绝提案】"):
-                        boundary = idx
-                if boundary >= 0:
-                    conn.execute(
-                        "UPDATE agent_sessions SET guardrail_cursor = ? "
-                        "WHERE session_id = ?",
-                        (min(boundary + 1, len(messages)), row["session_id"]),
-                    )
+        with transaction(conn):
+            applied = conn.execute(
+                "SELECT 1 FROM schema_migrations WHERE name = ?",
+                (GUARDRAIL_CURSOR_BACKFILL_MIGRATION,),
+            ).fetchone()
+            if applied is None:
+                if not fresh_sessions_table:
+                    _backfill_guardrail_cursors(conn)
+                conn.execute(
+                    "INSERT INTO schema_migrations(name) VALUES (?)",
+                    (GUARDRAIL_CURSOR_BACKFILL_MIGRATION,),
+                )
         defaults = Settings().model_dump()
         for k, v in defaults.items():
             conn.execute(
