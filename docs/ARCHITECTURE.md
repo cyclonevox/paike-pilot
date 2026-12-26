@@ -61,7 +61,8 @@ scripts/arch_lint.py  # 架构边界 AST Lint + 倒三角预算门禁（含 --se
 - `schedule_runs`：`run_id, base_run_id, status(OPTIMAL|FEASIBLE|PARTIAL), placed, unplaced_count,
   soft_penalty, diff_json, seed, note, is_current, created_at`（最多保留 20 版）。
 - `timetable` / `unplaced`：按 `run_id` 落已排格与缺排报告，随 run 级联删除。
-- `agent_sessions`：会话状态、消息历史、待审批 `Proposal`。
+- `agent_sessions`：会话状态、消息历史、待审批 `Proposal` 与服务端专控 `guardrail_cursor`
+  （仅 `approve`/`reject` 推进，用于截取跨轮护栏上下文）。
 
 ## 4. 5 类原语 + 预设 + 预留
 
@@ -110,9 +111,14 @@ L0 常识包 `build_default_school_presets()` 全为 `source=preset, hard=False`
 ## 7. API 契约（/api/v2 前缀 + /healthz）
 
 错误统一包裹：`{"code": "...", "detail": "...", "details": {...}}`；
-状态映射：`INVALID_*`/校验错 422、`*_NOT_FOUND`/`NO_SCHEDULE` 404、
-`CONSTRAINT_VIOLATION`/`VERIFICATION_FAILED`/`SCHEDULE_INFEASIBLE`/`STALE_PROPOSAL` 409、
-`FILE_TOO_LARGE` 413、`CONFIRM_REQUIRED` 等 400。
+状态映射：`INVALID_*`/`PIN_OUT_OF_RANGE`/`CONFLICTING_TARGET_ID`/请求校验错 422、
+`*_NOT_FOUND`/`NO_SCHEDULE` 404、
+`CONSTRAINT_VIOLATION`/`VERIFICATION_FAILED`/`SCHEDULE_INFEASIBLE`/`STALE_PROPOSAL`/
+`SETTINGS_CONFLICT_WITH_PIN` 409、`FILE_TOO_LARGE` 413、`CONFIRM_REQUIRED` 等 400。
+`POST /schedule/diagnose` 返回 `status`（`feasible|infeasible|unknown|model_invalid`）、
+`feasible`（仅 `stats.status in (OPTIMAL, FEASIBLE)` 为 true）、`reason`、`message`、
+`conflict_rule_ids`、`facts` 与 `stats`；`INFEASIBLE` 且无冲突规则时 `reason=physical_overload`
+说明为物理容量/课时超载，`UNKNOWN`（超时/未判定）与 `MODEL_INVALID` 分别独立标识。
 
 | 分组 | 端点 |
 |---|---|

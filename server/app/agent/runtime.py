@@ -38,28 +38,20 @@ from .tools import (
 
 _MessageList = list[dict[str, Any]]
 _ToolCallTuple = tuple[str, str, dict[str, Any]]
-_APPROVAL_MARKER_PREFIX = "【提案已批准】"
-_REJECTION_NOTE_PREFIX = "【已拒绝提案】"
 
 
 def _conversation_user_messages(
-    messages: _MessageList, current_user_message: str
+    messages: _MessageList,
+    guardrail_cursor: int,
+    current_user_message: str,
 ) -> list[str]:
-    """Collect pending-conversation user messages since last approval/rejection/start."""
-    collected: list[str] = []
-    for message in messages:
-        role = message.get("role")
-        content = str(message.get("content") or "")
-        if role == "user":
-            if content.startswith(_REJECTION_NOTE_PREFIX):
-                collected = []
-                continue
-            if content.startswith(_APPROVAL_MARKER_PREFIX):
-                collected = []
-                continue
-            collected.append(content)
-        elif role == "assistant" and content.startswith(_APPROVAL_MARKER_PREFIX):
-            collected = []
+    """Collect role=user messages after server-controlled guardrail_cursor only."""
+    start = max(0, min(int(guardrail_cursor), len(messages)))
+    collected = [
+        str(message.get("content") or "")
+        for message in messages[start:]
+        if message.get("role") == "user" and str(message.get("content") or "").strip()
+    ]
     if current_user_message.strip():
         collected.append(current_user_message)
     return collected
@@ -285,7 +277,12 @@ class AgentRuntime:
             "未生成待审批提案。请补充或简化需求后重试。"
         )
         history.append({"role": "assistant", "content": reply})
-        self._persist(session, status="idle", messages=history, pending_proposal=None)
+        self._persist(
+            session,
+            status="idle",
+            messages=history,
+            pending_proposal=None,
+        )
         return AgentTurnResponse(
             session_id=session_id,
             status="idle",
@@ -364,13 +361,11 @@ class AgentRuntime:
                 )
         else:
             summary = f"已应用 {applied_count} 项变更（未自动重排）。"
-        history = [dict(message) for message in session.messages]
-        history.append({
-            "role": "assistant",
-            "content": f"{_APPROVAL_MARKER_PREFIX}{proposal.proposal_id}：{proposal.summary}",
-        })
         self._persist(
-            session, status="idle", pending_proposal=None, messages=history
+            session,
+            status="idle",
+            pending_proposal=None,
+            guardrail_cursor=len(session.messages),
         )
         return ApprovalResult(
             session_id=session_id,
@@ -408,7 +403,13 @@ class AgentRuntime:
             reply += f"（理由：{clean_reason}）"
         reply += "，未写入任何变更；如需调整方案请直接说明。"
         history.append({"role": "assistant", "content": reply})
-        self._persist(session, status="idle", messages=history, pending_proposal=None)
+        self._persist(
+            session,
+            status="idle",
+            messages=history,
+            pending_proposal=None,
+            guardrail_cursor=len(history),
+        )
         return AgentTurnResponse(
             session_id=session_id,
             status="idle",
@@ -503,7 +504,9 @@ class AgentRuntime:
             return None
 
         guard_error = fuzzy_preference_guardrail(
-            _conversation_user_messages(session.messages, user_message),
+            _conversation_user_messages(
+                session.messages, session.guardrail_cursor, user_message
+            ),
             request.mutations,
             summary=request.summary,
             existing_rules=list(self.query_port.list_rules()),
@@ -591,6 +594,7 @@ class AgentRuntime:
             request.mutations,
             existing_rules=existing_rules,
             dry_run=report,
+            settings=self.query_port.get_settings(),
         )
         proposal = Proposal(
             proposal_id=f"prop_{uuid4().hex[:12]}",

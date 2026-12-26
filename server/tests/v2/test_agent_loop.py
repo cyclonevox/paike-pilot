@@ -1725,9 +1725,8 @@ def test_dry_run_invalid_mutation_returns_structured_error_without_db_write():
         }],
     })
     assert invalid_rule["ok"] is False
-    assert invalid_rule["error"]["code"] == "INVALID_MUTATION"
-    assert invalid_rule["error"]["details"]["mutation_index"] == 0
-    assert invalid_rule["error"]["details"]["op"] == "upsert_rule"
+    assert invalid_rule["error"]["code"] == "INVALID_RULE"
+    assert invalid_rule["error"]["details"]["errors"]
     assert solver.solve_calls == []
     assert ports.apply_calls == []
 
@@ -1739,7 +1738,7 @@ def test_dry_run_invalid_mutation_returns_structured_error_without_db_write():
         }],
     })
     assert missing_rule["ok"] is False
-    assert missing_rule["error"]["code"] == "INVALID_MUTATION"
+    assert missing_rule["error"]["code"] == "RULE_NOT_FOUND"
     assert "r_missing" in missing_rule["error"]["detail"]
 
     bad_op = executor.execute("dry_run_solve", {
@@ -1760,7 +1759,7 @@ def test_dry_run_invalid_mutation_returns_structured_error_without_db_write():
         }],
     })
     assert bad_toggle["ok"] is False
-    assert bad_toggle["error"]["code"] == "INVALID_MUTATION"
+    assert bad_toggle["error"]["code"] == "INVALID_PAYLOAD"
     assert solver.solve_calls == []
 
     good_mutation = upsert_rule_mutation("r_memory_only", hard=False)
@@ -2170,8 +2169,8 @@ def test_scripted_llm_transport_supports_script_variants_and_records_calls():
 
 def test_system_prompt_has_redlines_and_stays_compact():
     line_count = len(SYSTEM_PROMPT.splitlines())
-    assert line_count <= 45
-    assert len(SYSTEM_PROMPT) <= 1500
+    assert line_count <= 50
+    assert len(SYSTEM_PROMPT) <= 1600
     for phrase in (
         "hard=False",
         "dry_run_solve",

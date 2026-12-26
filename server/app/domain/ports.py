@@ -146,6 +146,7 @@ class AgentSessionRecord(_FrozenDTO):
     status: Literal["idle", "waiting_approval", "completed"] = "idle"
     messages: list[dict[str, Any]] = Field(default_factory=list)
     pending_proposal: Proposal | None = None
+    guardrail_cursor: int = Field(default=0, ge=0)
     updated_at: str = ""
 
     @model_validator(mode="after")
@@ -364,7 +365,9 @@ class CommandPort(Protocol):
     def delete_rule(self, rule_id: RuleId) -> None:
         ...
 
-    def apply_default_presets(self) -> list[Rule]:
+    def apply_default_presets(
+        self, *, overwrite_existing: bool = False
+    ) -> list[Rule]:
         ...
 
     def apply_mutations(self, mutations: list[Mutation]) -> int:

@@ -16,10 +16,17 @@ from app.domain import (
     PinRule,
     ResourcePool,
     Rule,
+    SequenceRule,
     Settings,
     SolveStats,
     Teacher,
     parse_rule,
+)
+from app.domain.semantics import (
+    cascade_delete_course,
+    cascade_remove_class,
+    cascade_remove_pool_demand,
+    cascade_remove_teacher,
 )
 from app.main import create_app
 from app.queries.views import SQLiteQueryService
@@ -634,3 +641,197 @@ def test_diagnose_rule_conflict_and_unknown_timeout(tmp_path: Path, monkeypatch)
         assert ubody["status"] == "unknown"
         assert ubody["reason"] == "solver_unknown"
         assert ubody["stats"]["status"] == "UNKNOWN"
+
+        monkeypatch.setattr(
+            services.solver,
+            "diagnose_conflicts",
+            lambda *args, **kwargs: (
+                [],
+                SolveStats(status="MODEL_INVALID", wall_time_sec=0.01),
+            ),
+        )
+        model_invalid = client.post("/api/v2/schedule/diagnose", json={})
+        assert model_invalid.status_code == 200, model_invalid.text
+        mbody = model_invalid.json()
+        assert mbody["feasible"] is False
+        assert mbody["status"] == "model_invalid"
+        assert mbody["reason"] == "model_invalid"
+        assert "超时" not in mbody["message"]
+        assert mbody["stats"]["status"] == "MODEL_INVALID"
+
+
+def test_parity_target_id_conflicts_and_strict_booleans(tmp_path: Path) -> None:
+    cmd, q = _seed_pair(tmp_path)
+    _assert_parity_error(
+        cmd,
+        q,
+        [Mutation(
+            op="toggle_rule",
+            payload={
+                "id": "r_pin_day5",
+                "rule_id": "preset_core_prefer_morning",
+                "enabled": True,
+            },
+            summary="冲突目标 ID",
+        )],
+        "CONFLICTING_TARGET_ID",
+    )
+    _assert_parity_error(
+        cmd,
+        q,
+        [Mutation(
+            op="delete_teacher",
+            payload={"id": "t1", "teacher_id": "t2"},
+            summary="冲突删除教师",
+        )],
+        "CONFLICTING_TARGET_ID",
+    )
+    for bad_enabled in ("false", 0, 1):
+        _assert_parity_error(
+            cmd,
+            q,
+            [Mutation(
+                op="toggle_rule",
+                payload={"rule_id": "r_pin_day5", "enabled": bad_enabled},
+                summary="非布尔开关",
+            )],
+            "INVALID_PAYLOAD",
+        )
+    for bad_overwrite in ("true", 0, 1):
+        _assert_parity_error(
+            cmd,
+            q,
+            [Mutation(
+                op="apply_presets",
+                payload={"overwrite_existing": bad_overwrite},
+                summary="非布尔覆盖开关",
+            )],
+            "INVALID_PAYLOAD",
+        )
+
+
+def test_multiple_block_rules_solve_verify_and_diagnose() -> None:
+    settings = Settings(days_per_week=5, periods_per_day=8, morning_periods=4)
+    ev = Event(
+        id="ev1",
+        course_id="co1",
+        class_ids=("c1",),
+        teacher_ids=("t1",),
+        weekly_count=4,
+    )
+    blk2 = SequenceRule(
+        id="blk2",
+        mode="block",
+        selector=EventSelector(event_ids=("ev1",)),
+        size=2,
+        min_blocks=2,
+        hard=True,
+        source="manual",
+    )
+    blk4 = SequenceRule(
+        id="blk4",
+        mode="block",
+        selector=EventSelector(event_ids=("ev1",)),
+        size=4,
+        min_blocks=1,
+        hard=True,
+        source="manual",
+    )
+    result = solve([ev], [blk2, blk4], settings, allow_partial=False, time_limit_sec=5.0)
+    assert result.status == "OPTIMAL"
+    assert len(result.placements) == 4
+    report = ScheduleVerifier().verify_schedule(
+        [ev], [blk2, blk4], result.placements, result.unplaced, settings
+    )
+    assert report.passed is True
+
+    # 两条互斥 hard block 规则：2天×3节，weekly_count=4，blk2(min2) 与 blk3(min1)
+    settings2 = Settings(days_per_week=2, periods_per_day=3, morning_periods=2)
+    ev2 = Event(
+        id="ev2",
+        course_id="co1",
+        class_ids=("c1",),
+        teacher_ids=("t1",),
+        weekly_count=4,
+    )
+    blk2b = SequenceRule(
+        id="blk2",
+        mode="block",
+        selector=EventSelector(event_ids=("ev2",)),
+        size=2,
+        min_blocks=2,
+        hard=True,
+        source="manual",
+    )
+    blk3 = SequenceRule(
+        id="blk3",
+        mode="block",
+        selector=EventSelector(event_ids=("ev2",)),
+        size=3,
+        min_blocks=1,
+        hard=True,
+        source="manual",
+    )
+    assert solve(
+        [ev2], [blk2b], settings2, allow_partial=False, time_limit_sec=5.0
+    ).status == "OPTIMAL"
+    assert solve(
+        [ev2], [blk3], settings2, allow_partial=False, time_limit_sec=5.0
+    ).status == "OPTIMAL"
+    core, stats = diagnose_conflicts(
+        [ev2], [blk2b, blk3], settings2, time_limit_sec=5.0
+    )
+    assert stats.status == "INFEASIBLE"
+    assert set(core) == {"blk2", "blk3"}
+    combined = solve(
+        [ev2], [blk2b, blk3], settings2, allow_partial=True, time_limit_sec=5.0
+    )
+    assert combined.status == "INFEASIBLE"
+
+    # hard block + soft block 并存：软罚分与 verifier 对账一致
+    soft_blk3 = SequenceRule(
+        id="blk3_soft",
+        mode="block",
+        selector=EventSelector(event_ids=("ev2",)),
+        size=3,
+        min_blocks=1,
+        hard=False,
+        weight=7,
+        source="manual",
+    )
+    soft_result = solve(
+        [ev2], [blk2b, soft_blk3], settings2, allow_partial=False, time_limit_sec=5.0
+    )
+    assert soft_result.status in ("OPTIMAL", "FEASIBLE")
+    soft_report = ScheduleVerifier().verify_schedule(
+        [ev2],
+        [blk2b, soft_blk3],
+        soft_result.placements,
+        soft_result.unplaced,
+        settings2,
+    )
+    assert soft_report.passed is True
+    assert soft_report.recomputed_soft_penalty == soft_result.total_soft_penalty == 7
+
+
+def test_cascade_helpers_are_pure_and_never_mutate_input_mapping() -> None:
+    ev = Event(
+        id="ev1",
+        course_id="co1",
+        class_ids=("cl1", "cl2"),
+        teacher_ids=("t1", "t2"),
+        weekly_count=1,
+        resource_demands={"p1": 1, "p2": 1},
+    )
+    original = {"ev1": ev}
+    by_teacher = cascade_remove_teacher(original, "t1")
+    assert original["ev1"].teacher_ids == ("t1", "t2")
+    assert by_teacher["ev1"].teacher_ids == ("t2",)
+    by_class = cascade_remove_class(original, "cl2")
+    assert original["ev1"].class_ids == ("cl1", "cl2")
+    assert by_class["ev1"].class_ids == ("cl1",)
+    without_course = cascade_delete_course(original, "co1")
+    assert "ev1" in original and without_course == {}
+    by_pool = cascade_remove_pool_demand(original, "p2")
+    assert original["ev1"].resource_demands == {"p1": 1, "p2": 1}
+    assert by_pool["ev1"].resource_demands == {"p1": 1}

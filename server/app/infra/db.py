@@ -127,6 +127,7 @@ CREATE TABLE IF NOT EXISTS agent_sessions (
     CHECK (status IN ('idle', 'waiting_approval', 'completed')),
   messages_json TEXT NOT NULL DEFAULT '[]',
   pending_proposal_json TEXT,
+  guardrail_cursor INTEGER NOT NULL DEFAULT 0,
   updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
 );
 """
@@ -148,6 +149,15 @@ def init_v2_db(db_path: Path | str | None = None) -> None:
     """Create all v2 tables and seed default Settings idempotently."""
     with connect_v2(db_path) as conn:
         conn.executescript(V2_SCHEMA)
+        session_columns = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(agent_sessions)").fetchall()
+        }
+        if "guardrail_cursor" not in session_columns:
+            conn.execute(
+                "ALTER TABLE agent_sessions "
+                "ADD COLUMN guardrail_cursor INTEGER NOT NULL DEFAULT 0"
+            )
         defaults = Settings().model_dump()
         for k, v in defaults.items():
             conn.execute(

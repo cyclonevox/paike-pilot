@@ -461,7 +461,7 @@ def test_validation_error_endpoints_are_json_safe(tmp_path: Path) -> None:
             json={"candidate_mutations": bad_rule_mutation},
         )
         assert dry_run.status_code == 422, dry_run.text
-        assert dry_run.json()["code"] == "INVALID_MUTATION"
+        assert dry_run.json()["code"] == "INVALID_RULE"
         assert set(dry_run.json()["details"]["errors"][0]) == {"loc", "msg", "type"}
 
         diagnose = client.post(
@@ -469,7 +469,7 @@ def test_validation_error_endpoints_are_json_safe(tmp_path: Path) -> None:
             json={"candidate_mutations": bad_rule_mutation},
         )
         assert diagnose.status_code == 422, diagnose.text
-        assert diagnose.json()["code"] == "INVALID_MUTATION"
+        assert diagnose.json()["code"] == "INVALID_RULE"
         assert set(diagnose.json()["details"]["errors"][0]) == {"loc", "msg", "type"}
 
         exported = client.get("/api/v2/io/master.xlsx")
@@ -494,7 +494,7 @@ def test_validation_error_endpoints_are_json_safe(tmp_path: Path) -> None:
         trace = message.json()["tool_trace"]
         assert trace and trace[0]["ok"] is False
         error = trace[0]["error"]
-        assert error["code"] == "INVALID_MUTATION"
+        assert error["code"] == "INVALID_RULE"
         assert set(error["details"]["errors"][0]) == {"loc", "msg", "type"}
 
 
