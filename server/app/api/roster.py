@@ -4,7 +4,7 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, Body, Depends, Query
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel
 
 from ..domain import (
     ClassGroup,
@@ -16,10 +16,8 @@ from ..domain import (
     EventId,
     ResourcePool,
     ResourcePoolId,
-    Settings,
     Teacher,
     TeacherId,
-    sanitize_validation_errors,
 )
 from .deps import AppServices, get_services
 
@@ -50,17 +48,7 @@ def update_settings(
     payload: dict[str, Any] = Body(...),
     services: AppServices = Depends(get_services),
 ) -> dict[str, Any]:
-    merged = services.query.get_settings().model_dump()
-    merged.update(payload)
-    try:
-        settings = Settings.model_validate(merged)
-    except ValidationError as exc:
-        raise DomainError(
-            "INVALID_PAYLOAD",
-            "设置参数校验失败",
-            {"errors": sanitize_validation_errors(exc.errors(include_context=False))},
-        ) from exc
-    return services.command.update_settings(settings).model_dump(mode="json")
+    return services.command.merge_settings(payload).model_dump(mode="json")
 
 
 # ---- teachers ----

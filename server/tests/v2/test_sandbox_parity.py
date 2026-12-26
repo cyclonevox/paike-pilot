@@ -359,6 +359,36 @@ def test_parity_delete_cascades_and_orphan_cleanup(tmp_path: Path) -> None:
     assert {e.id for e in q_course.list_events()} == {"ev_math"}
 
 
+def test_parity_conflicting_id_is_rejected(tmp_path: Path) -> None:
+    cmd, q = _seed_pair(tmp_path / "conflicting_ids")
+    for mutation in (
+        Mutation(
+            op="delete_teacher",
+            payload={"id": "t1", "teacher_id": "t2"},
+            summary="冲突删除教师",
+        ),
+        Mutation(
+            op="toggle_rule",
+            payload={
+                "id": "r_pin_day5",
+                "rule_id": "preset_core_prefer_morning",
+                "enabled": False,
+            },
+            summary="冲突开关",
+        ),
+        Mutation(
+            op="delete_rule",
+            payload={"id": "preset_core_prefer_morning", "rule_id": "r_pin_day5"},
+            summary="冲突删除规则",
+        ),
+    ):
+        _assert_parity_error(cmd, q, [mutation], "CONFLICTING_TARGET_ID")
+    assert {t.id for t in q.list_teachers()} == {"t1", "t2"}
+    rules_by_id = {r.id: r for r in q.list_rules()}
+    assert rules_by_id["r_pin_day5"].enabled is True
+    assert rules_by_id["preset_core_prefer_morning"].enabled is True
+
+
 def test_parity_settings_pin_conflict_and_pin_bounds(tmp_path: Path) -> None:
     cmd, q = _seed_pair(tmp_path / "settings")
     _assert_parity_error(

@@ -3,11 +3,14 @@ from __future__ import annotations
 
 from fastapi import FastAPI, Request
 from fastapi.encoders import jsonable_encoder
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from pydantic import ValidationError
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from ..domain.models import DomainError, sanitize_validation_errors
+from ..io import file_too_large_error
 
 # DomainError 错误码 → HTTP 状态映射（未列出的 INVALID_* 为 422，其余为 400）
 _ERROR_STATUS: dict[str, int] = {
@@ -65,6 +68,18 @@ def register_exception_handlers(app: FastAPI) -> None:
             status_code=422,
             content=_error_body("VALIDATION_ERROR", detail, {"errors": errors}),
         )
+
+    @app.exception_handler(StarletteHTTPException)
+    async def _http_exception_handler(
+        request: Request, exc: StarletteHTTPException
+    ) -> Response:
+        if exc.status_code == 413:
+            err = file_too_large_error()
+            return JSONResponse(
+                status_code=413,
+                content=jsonable_encoder(_error_body(err.code, err.detail, err.details)),
+            )
+        return await http_exception_handler(request, exc)  # type: ignore[arg-type]
 
     @app.exception_handler(ValidationError)
     async def _pydantic_validation_handler(

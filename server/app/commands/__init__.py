@@ -101,6 +101,11 @@ class SQLiteCommandService:
         with connect_v2(self.db_path) as conn:
             return roster.update_settings(conn, settings)
 
+    def merge_settings(self, patch: dict[str, Any]) -> Settings:
+        """单事务内读取-合并-校验-写入 Settings，串行化并发部分更新。"""
+        with connect_v2(self.db_path, immediate=True) as conn:
+            return self._update_settings_conn(conn, patch, "update_settings")
+
     def upsert_teacher(self, teacher: Teacher) -> Teacher:
         with connect_v2(self.db_path) as conn:
             return roster.upsert_teacher(conn, teacher)
@@ -196,7 +201,7 @@ class SQLiteCommandService:
     def apply_mutations(self, mutations: list[Mutation]) -> int:
         if not mutations:
             return 0
-        with connect_v2(self.db_path) as conn:
+        with connect_v2(self.db_path, immediate=True) as conn:
             for mutation in mutations:
                 self._apply_one(conn, mutation)
         return len(mutations)
@@ -269,7 +274,7 @@ class SQLiteCommandService:
         else:  # pragma: no cover - MutationOp is a closed Literal
             raise DomainError("INVALID_PAYLOAD", f"未知变更操作：{op}")
 
-    def _update_settings_conn(self, conn, raw: Any, op: str) -> None:
+    def _update_settings_conn(self, conn, raw: Any, op: str) -> Settings:
         merged = (
             {**get_settings(conn).model_dump(), **raw}
             if isinstance(raw, dict)
@@ -281,7 +286,7 @@ class SQLiteCommandService:
             raise _invalid_payload(
                 op, sanitize_validation_errors(exc.errors(include_context=False))
             ) from exc
-        roster.update_settings(conn, settings)
+        return roster.update_settings(conn, settings)
 
 
 __all__ = ["SQLiteCommandService"]

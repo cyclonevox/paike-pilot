@@ -46,7 +46,10 @@ LLM 永远不直接生成 timetable 或直接写库；写操作只有 `approve` 
   `upsert_rule`/`toggle_rule`/`delete_rule`、`apply_presets`。
   mutation `payload` 支持直接字段或单键包装（`settings`/`teacher`/`class`/`course`/
   `resource_pool`/`event`/`rule`），沙箱 dry-run 与 approve 落库保持同一解包语义；
-  `update_settings` 支持只传部分字段，会与当前/已存 `Settings` 合并而不是回退默认值。
+  同时携带专用字段（如 `teacher_id`/`rule_id`）与通用 `id` 且值不一致时直接拒绝并抛
+  `CONFLICTING_TARGET_ID`；值一致或仅提供一个时正常解析（空白/非字符串视为无效）；
+  `update_settings` 支持只传部分字段，在单写事务内与当前/已存 `Settings` 原子合并而不是回退默认值，
+  并发部分更新不会互相覆盖。
 - `source` 规则来源口径：`manual`/`agent`/`preset`。API/人工 CRUD 与 Rule 模型缺省 `source="manual"`；
   Agent 侧 prompt 约定新增/调整规则显式写 `source="agent"`；L0 常识包由预设接口写入
   `source="preset"` 且全为 `hard=False` 软约束，默认 `overwrite_existing=false` 保留已有规则，
@@ -65,6 +68,8 @@ LLM 永远不直接生成 timetable 或直接写库；写操作只有 `approve` 
 
 `OpenAICompatibleTransport` 支持 Chat Completions 与 Responses API 的 tool calling；
 `ScriptedLLMTransport` 提供离线剧本，用于单测与 Tier C 离线评测。
+transport 未显式传入的字段（含 `reasoning_effort`）统一从 `resolve_llm_config()` 解析默认值，
+显式传入 `reasoning_effort=""` 则关闭 effort 透传。
 Responses API 模型默认 `reasoning_effort=xhigh`，按协议透传为请求体
 `reasoning: {"effort": ...}`；未显式设置 `LLM_TIMEOUT_SECONDS` 时 Responses API
 默认超时 240s，Chat Completions 默认 60s。

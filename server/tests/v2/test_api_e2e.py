@@ -2,9 +2,14 @@
 from __future__ import annotations
 
 import io
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import pytest
 from app.agent import ScriptedLLMTransport
+from app.api import io as io_api
+from app.api import roster as roster_api
 from app.io import MAX_MASTER_WORKBOOK_BYTES
 from app.main import create_app
 from fastapi.testclient import TestClient
@@ -337,6 +342,54 @@ def test_settings_validation_error_returns_422_json(tmp_path: Path) -> None:
         assert "morning_periods" in errors[0]["msg"]
 
 
+def test_settings_partial_update_merges_atomically(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = create_app(
+        tmp_path / "settings_atomic.db",
+        llm_transport=ScriptedLLMTransport([]),
+    )
+    with TestClient(app) as client:
+        first = client.put("/api/v2/settings", json={"days_per_week": 4})
+        assert first.status_code == 200, first.text
+        assert first.json()["days_per_week"] == 4
+        assert first.json()["periods_per_day"] == 8
+
+        second = client.put("/api/v2/settings", json={"periods_per_day": 6})
+        assert second.status_code == 200, second.text
+        assert second.json() == {
+            "days_per_week": 4,
+            "periods_per_day": 6,
+            "morning_periods": 4,
+        }
+
+        services = app.state.services
+        original_get = services.query.get_settings
+        barrier = threading.Barrier(2, timeout=2)
+
+        def synchronized_get():
+            settings = original_get()
+            barrier.wait()
+            return settings
+
+        monkeypatch.setattr(services.query, "get_settings", synchronized_get)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            prepare_future = pool.submit(
+                roster_api.update_settings, {"days_per_week": 6}, services
+            )
+            partial_future = pool.submit(
+                roster_api.update_settings, {"morning_periods": 2}, services
+            )
+            assert prepare_future.result(timeout=5)["days_per_week"] == 6
+            assert partial_future.result(timeout=5)["morning_periods"] == 2
+        monkeypatch.setattr(services.query, "get_settings", original_get)
+        assert client.get("/api/v2/settings").json() == {
+            "days_per_week": 6,
+            "periods_per_day": 6,
+            "morning_periods": 2,
+        }
+
+
 def test_stale_proposal_approve_returns_409_without_applying(tmp_path: Path) -> None:
     agent_proposal = {
         "summary": "新增一条软规则",
@@ -404,6 +457,52 @@ def test_master_import_rejects_oversized_upload(tmp_path: Path) -> None:
         body = response.json()
         assert body["code"] == "FILE_TOO_LARGE"
         assert body["details"]["max_bytes"] == MAX_MASTER_WORKBOOK_BYTES
+
+
+def test_master_import_rejects_oversize_before_multipart_parsing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = create_app(
+        tmp_path / "upload_guard.db",
+        llm_transport=ScriptedLLMTransport([]),
+    )
+    with TestClient(app) as client:
+        monkeypatch.setattr(
+            io_api,
+            "import_master_workbook",
+            lambda *args, **kwargs: pytest.fail("oversized upload was parsed"),
+        )
+        declared = client.post(
+            "/api/v2/io/master.xlsx",
+            content=b"x",
+            headers={"content-length": str(io_api.MAX_MASTER_REQUEST_BYTES + 1)},
+        )
+        assert declared.status_code == 413, declared.text
+        assert declared.json()["code"] == "FILE_TOO_LARGE"
+        assert declared.json()["details"]["max_bytes"] == MAX_MASTER_WORKBOOK_BYTES
+
+        boundary = "----paike-upload-boundary"
+        header = (
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="file"; filename="huge.xlsx"\r\n'
+            "Content-Type: application/octet-stream\r\n\r\n"
+        ).encode()
+        footer = f"\r\n--{boundary}--\r\n".encode()
+
+        def chunked_body():
+            yield header
+            block = b"P" * (1024 * 1024)
+            for _ in range(12):
+                yield block
+            yield footer
+
+        chunked = client.post(
+            "/api/v2/io/master.xlsx",
+            content=chunked_body(),
+            headers={"content-type": f"multipart/form-data; boundary={boundary}"},
+        )
+        assert chunked.status_code == 413, chunked.text
+        assert chunked.json()["code"] == "FILE_TOO_LARGE"
 
 
 def test_validation_error_endpoints_are_json_safe(tmp_path: Path) -> None:
