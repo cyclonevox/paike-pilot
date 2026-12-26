@@ -47,6 +47,7 @@ from .ports import (
     ToolCallRequest,
     ToolDefinition,
     VerifierPort,
+    extract_mutation_id,
     unwrap_mutation_payload,
 )
 from .presets import (
@@ -131,6 +132,7 @@ __all__ = [
     "build_default_school_presets",
     "dump_rule",
     "dump_rule_json",
+    "extract_mutation_id",
     "parse_rule",
     "parse_rules",
     "sanitize_validation_errors",

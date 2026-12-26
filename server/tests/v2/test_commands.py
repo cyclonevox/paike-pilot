@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -733,6 +735,51 @@ def test_update_settings_mutation_merges_with_stored_settings(env):
     assert exc.value.code == "INVALID_PAYLOAD"
     assert env.q.get_settings() == Settings(
         days_per_week=4, periods_per_day=7, morning_periods=3
+    )
+
+
+@pytest.mark.parametrize(
+    "update_call",
+    [
+        pytest.param(
+            lambda cmd: cmd.merge_settings({"morning_periods": 3}),
+            id="merge_settings",
+        ),
+        pytest.param(
+            lambda cmd: cmd.apply_mutations([
+                Mutation(
+                    op="update_settings",
+                    payload={"morning_periods": 3},
+                    summary="并发更新上午节数",
+                )
+            ]),
+            id="apply_mutations",
+        ),
+    ],
+)
+def test_partial_settings_update_serializes_with_concurrent_writer(env, update_call):
+    started = threading.Event()
+    finished = threading.Event()
+
+    def worker() -> None:
+        started.set()
+        update_call(env.cmd)
+        finished.set()
+
+    with connect_v2(env.db_path, immediate=True) as conn:
+        conn.execute(
+            "UPDATE settings SET value_json = ? WHERE key = ?",
+            (json.dumps(7), "periods_per_day"),
+        )
+        thread = threading.Thread(target=worker)
+        thread.start()
+        assert started.wait(timeout=2)
+        time.sleep(0.2)
+        assert not finished.is_set()
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert env.q.get_settings() == Settings(
+        days_per_week=5, periods_per_day=7, morning_periods=3
     )
 
 

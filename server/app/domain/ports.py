@@ -112,6 +112,19 @@ def unwrap_mutation_payload(op: str, payload: Mapping[str, Any]) -> dict[str, An
     return dict(payload)
 
 
+def extract_mutation_id(payload: Mapping[str, Any], *keys: str) -> str | None:
+    """统一 mutation 目标 ID 取键语义：专用键优先于通用 `id`，忽略空白/非字符串值。
+
+    沙箱 dry-run 与落库 commit 必须解析出同一目标；同时携带专用键与 `id` 且不一致时，
+    以专用键（如 `teacher_id`/`rule_id`）为准。
+    """
+    for field in (*keys, "id"):
+        value = payload.get(field)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
 class DryRunReport(_FrozenDTO):
     """Sandbox solve + verification preview shown to the user before commit."""
     feasible: bool

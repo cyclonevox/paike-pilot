@@ -30,6 +30,7 @@ from ..domain.ports import (
     ScheduleRunRecord,
     SolverPort,
     VerifierPort,
+    extract_mutation_id,
     unwrap_mutation_payload,
 )
 from ..domain.rules import Rule
@@ -51,15 +52,15 @@ def _invalid_payload(op: str, errors: Any) -> DomainError:
     )
 
 
-def _payload_get(op: str, payload: dict[str, Any], *keys: str) -> Any:
-    for key in keys:
-        if key in payload:
-            return payload[key]
-    raise DomainError(
-        "INVALID_PAYLOAD",
-        f"变更 {op} 缺少字段：{'/'.join(keys)}",
-        {"op": op, "payload": payload},
-    )
+def _payload_id(op: str, payload: dict[str, Any], *keys: str) -> str:
+    value = extract_mutation_id(payload, *keys)
+    if value is None:
+        raise DomainError(
+            "INVALID_PAYLOAD",
+            f"变更 {op} 缺少有效字段：{'/'.join(keys)}",
+            {"op": op, "payload": payload},
+        )
+    return value
 
 
 def _parse_model(op: str, cls: Any, payload: dict[str, Any]) -> Any:
@@ -90,6 +91,11 @@ class SQLiteCommandService:
     def update_settings(self, settings: Settings) -> Settings:
         with connect_v2(self.db_path) as conn:
             return roster.update_settings(conn, settings)
+
+    def merge_settings(self, patch: dict[str, Any]) -> Settings:
+        """单事务内读取-合并-校验-写入 Settings，串行化并发部分更新。"""
+        with connect_v2(self.db_path, immediate=True) as conn:
+            return self._update_settings_conn(conn, patch, "update_settings")
 
     def upsert_teacher(self, teacher: Teacher) -> Teacher:
         with connect_v2(self.db_path) as conn:
@@ -186,7 +192,7 @@ class SQLiteCommandService:
     def apply_mutations(self, mutations: list[Mutation]) -> int:
         if not mutations:
             return 0
-        with connect_v2(self.db_path) as conn:
+        with connect_v2(self.db_path, immediate=True) as conn:
             for mutation in mutations:
                 self._apply_one(conn, mutation)
         return len(mutations)
@@ -203,41 +209,51 @@ class SQLiteCommandService:
                 conn, _parse_model(op, Teacher, unwrap_mutation_payload(op, payload))
             )
         elif op == "delete_teacher":
-            roster.delete_teacher(conn, _payload_get(op, payload, "id", "teacher_id"))
+            roster.delete_teacher(
+                conn, TeacherId(_payload_id(op, payload, "teacher_id"))
+            )
         elif op == "upsert_class":
             roster.upsert_class(
                 conn, _parse_model(op, ClassGroup, unwrap_mutation_payload(op, payload))
             )
         elif op == "delete_class":
-            roster.delete_class(conn, _payload_get(op, payload, "id", "class_id"))
+            roster.delete_class(
+                conn, ClassId(_payload_id(op, payload, "class_id"))
+            )
         elif op == "upsert_course":
             roster.upsert_course(
                 conn, _parse_model(op, Course, unwrap_mutation_payload(op, payload))
             )
         elif op == "delete_course":
-            roster.delete_course(conn, _payload_get(op, payload, "id", "course_id"))
+            roster.delete_course(
+                conn, CourseId(_payload_id(op, payload, "course_id"))
+            )
         elif op == "upsert_resource_pool":
             roster.upsert_resource_pool(
                 conn,
                 _parse_model(op, ResourcePool, unwrap_mutation_payload(op, payload)),
             )
         elif op == "delete_resource_pool":
-            roster.delete_resource_pool(conn, _payload_get(op, payload, "id", "pool_id"))
+            roster.delete_resource_pool(
+                conn, ResourcePoolId(_payload_id(op, payload, "pool_id"))
+            )
         elif op == "upsert_event":
             roster.upsert_event(
                 conn, _parse_model(op, Event, unwrap_mutation_payload(op, payload))
             )
         elif op == "delete_event":
-            roster.delete_event(conn, _payload_get(op, payload, "id", "event_id"))
+            roster.delete_event(
+                conn, EventId(_payload_id(op, payload, "event_id"))
+            )
         elif op == "upsert_rule":
             rule_ops.upsert_rule(conn, unwrap_mutation_payload(op, payload))
         elif op == "toggle_rule":
-            rule_id = _payload_get(op, payload, "id", "rule_id")
+            rule_id = RuleId(_payload_id(op, payload, "rule_id"))
             if "enabled" not in payload:
                 raise DomainError("INVALID_PAYLOAD", f"变更 {op} 缺少字段：enabled")
             rule_ops.toggle_rule(conn, rule_id, enabled=bool(payload["enabled"]))
         elif op == "delete_rule":
-            rule_ops.delete_rule(conn, _payload_get(op, payload, "id", "rule_id"))
+            rule_ops.delete_rule(conn, RuleId(_payload_id(op, payload, "rule_id")))
         elif op == "apply_presets":
             rule_ops.apply_default_presets(
                 conn,
@@ -247,7 +263,7 @@ class SQLiteCommandService:
         else:  # pragma: no cover - MutationOp is a closed Literal
             raise DomainError("INVALID_PAYLOAD", f"未知变更操作：{op}")
 
-    def _update_settings_conn(self, conn, raw: Any, op: str) -> None:
+    def _update_settings_conn(self, conn, raw: Any, op: str) -> Settings:
         merged = (
             {**get_settings(conn).model_dump(), **raw}
             if isinstance(raw, dict)
@@ -259,7 +275,7 @@ class SQLiteCommandService:
             raise _invalid_payload(
                 op, sanitize_validation_errors(exc.errors(include_context=False))
             ) from exc
-        roster.update_settings(conn, settings)
+        return roster.update_settings(conn, settings)
 
 
 __all__ = ["SQLiteCommandService"]

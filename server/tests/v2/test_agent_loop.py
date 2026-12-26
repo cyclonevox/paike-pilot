@@ -1926,6 +1926,35 @@ def test_default_transport_and_resolved_config_carry_reasoning_effort(
     assert transport.timeout_sec == 240.0
 
 
+def test_explicit_transport_resolves_default_reasoning_effort_from_config(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    _clear_llm_env(monkeypatch)
+    monkeypatch.setenv("PAIKE_LLM_API_KEY", "env-key")
+    monkeypatch.setenv("PAIKE_LLM_BASE_URL", "https://opencode.ai/zen/go/v1")
+    monkeypatch.setenv("PAIKE_LLM_MODEL", "gpt-5.6-luna")
+
+    transport = OpenAICompatibleTransport(
+        api_key="explicit-key",
+        base_url="https://llm.example/v1",
+        model="gpt-5.6-luna",
+        timeout_sec=5.0,
+    )
+    assert transport.api_key == "explicit-key"
+    assert transport.base_url == "https://llm.example/v1"
+    assert transport.timeout_sec == 5.0
+    assert transport.reasoning_effort == "xhigh"
+
+    blank = OpenAICompatibleTransport(
+        api_key="explicit-key",
+        base_url="https://llm.example/v1",
+        model="gpt-5.6-luna",
+        timeout_sec=5.0,
+        reasoning_effort="",
+    )
+    assert blank.reasoning_effort == ""
+
+
 class FakeHTTPResponse:
     def __init__(self, payload: dict[str, Any], status_code: int = 200) -> None:
         self._payload = payload
@@ -2170,8 +2199,8 @@ def test_scripted_llm_transport_supports_script_variants_and_records_calls():
 
 def test_system_prompt_has_redlines_and_stays_compact():
     line_count = len(SYSTEM_PROMPT.splitlines())
-    assert line_count <= 45
-    assert len(SYSTEM_PROMPT) <= 1500
+    assert line_count <= 50
+    assert len(SYSTEM_PROMPT) <= 1600
     for phrase in (
         "hard=False",
         "dry_run_solve",

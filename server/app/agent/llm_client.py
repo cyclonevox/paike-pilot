@@ -186,7 +186,15 @@ class OpenAICompatibleTransport:
         http_client: Any | None = None,
     ) -> None:
         resolved: LLMConfig | None = None
-        if api_key is None or base_url is None or model is None or timeout_sec is None:
+        if (
+            api_key is None
+            or base_url is None
+            or model is None
+            or timeout_sec is None
+            or reasoning_effort is None
+        ):
+            # 所有未显式传入的字段（含 reasoning_effort）统一回落到
+            # resolve_llm_config() 的默认解析语义；显式 "" 仍表示关闭 effort。
             resolved = resolve_llm_config()
         self.api_key = api_key if api_key is not None else (resolved.api_key if resolved else "")
         self.base_url = (base_url if base_url is not None else (

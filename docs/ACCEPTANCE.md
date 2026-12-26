@@ -53,6 +53,11 @@
 | INV-9 | 硬 `sequence` 满足 block / isolated / same_slot / no_follow 语义 |
 | INV-10 | 独立重算 soft_penalty 与求解器输出一致（验证 oracle 对账） |
 
+**硬连堂 partial 边界（设计约定）**：`allow_partial` 只放开课时缺口（缺排写入 `unplaced`），
+硬 `sequence` 的 block 最小连堂块数仍保持硬约束；教师整周禁排或可用时段凑不出连续块时，
+严格阶段与 partial 阶段均返回 `INFEASIBLE`，不会产出违反 INV-9 的 `PARTIAL`。
+独立校验器对缺失硬连堂同样记 hard `SEQUENCE_BLOCK`，求解、校验与冲突诊断口径一致。
+
 落库门禁：`run_schedule` 仅当 `VerifyReport.passed` 时单事务落库并切 current；
 `PARTIAL`（有 unplaced 但硬约束合法）允许落库；硬不可行/校验失败不落库、不改 current。
 `verify_schedule` 与 `--self-test` 均禁止 import `app.solver`。
