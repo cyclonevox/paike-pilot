@@ -138,8 +138,10 @@ L0 常识包 `build_default_school_presets()` 全为 `source=preset, hard=False`
 
 `POST /io/master.xlsx`：multipart `file` + query `replace_existing`（默认 false）；
 上传文件上限 10MB；工作簿 sheet：Settings / Teachers / Classes / Courses / ResourcePools / Events。
-路由层在 multipart 解析/落盘前按 `Content-Length` 与流式字节上限（10MB + 64KB multipart
-开销余量）提前返回 413 `FILE_TOO_LARGE`，解析后仍按文件本体 10MB 精确判定。
+请求携带 `Content-Length` 且超过「10MB + 64KB multipart 开销上限」时，路由层在解析前直接
+返回 413 `FILE_TOO_LARGE`；其余请求经 `limited_receive` 在流式解析中累计入站字节，超限即
+返回 413（已接收分块可能已被 multipart 解析器 spool 到临时文件，但不会落库或触发导入）。
+解析完成后仍按文件本体 10MB 精确判定并返回 413 `FILE_TOO_LARGE`。
 
 `PUT /settings`：请求体为部分字段补丁，在单个 `BEGIN IMMEDIATE` 写事务内读取-合并-校验-写入；
 并发部分更新按事务串行化，不会因跨连接先读后写而互相覆盖。

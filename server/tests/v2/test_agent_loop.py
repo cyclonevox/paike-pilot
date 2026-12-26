@@ -1981,6 +1981,64 @@ def test_explicit_transport_resolves_default_reasoning_effort_from_config(
     assert blank.reasoning_effort == ""
 
 
+def test_explicit_transport_default_effort_follows_explicit_model(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+):
+    _clear_llm_env(monkeypatch)
+    monkeypatch.setattr(
+        "app.config.OPENCODE_AUTH_PATH", tmp_path / "missing-auth.json"
+    )
+
+    responses = OpenAICompatibleTransport(
+        api_key="explicit-key",
+        base_url="https://llm.example/v1",
+        model="gpt-5.6-luna",
+        timeout_sec=5.0,
+    )
+    assert responses.api_style == "responses"
+    assert responses.reasoning_effort == "xhigh"
+
+    chat = OpenAICompatibleTransport(
+        api_key="explicit-key",
+        base_url="https://llm.example/v1",
+        model="deepseek-chat",
+        timeout_sec=5.0,
+    )
+    assert chat.api_style == "chat"
+    assert chat.reasoning_effort == ""
+
+    # Explicit model decides the default even when env config points at another model.
+    monkeypatch.setenv("PAIKE_LLM_API_KEY", "env-key")
+    monkeypatch.setenv("PAIKE_LLM_BASE_URL", "https://api.deepseek.com")
+    monkeypatch.setenv("PAIKE_LLM_MODEL", "deepseek-chat")
+    mismatched = OpenAICompatibleTransport(
+        api_key="explicit-key",
+        base_url="https://llm.example/v1",
+        model="gpt-5.6-luna",
+        timeout_sec=5.0,
+    )
+    assert mismatched.api_style == "responses"
+    assert mismatched.reasoning_effort == "xhigh"
+
+    monkeypatch.setenv("LLM_REASONING_EFFORT", "medium")
+    env_effort = OpenAICompatibleTransport(
+        api_key="explicit-key",
+        base_url="https://llm.example/v1",
+        model="gpt-5.6-luna",
+        timeout_sec=5.0,
+    )
+    assert env_effort.reasoning_effort == "medium"
+
+    explicit_effort = OpenAICompatibleTransport(
+        api_key="explicit-key",
+        base_url="https://llm.example/v1",
+        model="gpt-5.6-luna",
+        timeout_sec=5.0,
+        reasoning_effort="high",
+    )
+    assert explicit_effort.reasoning_effort == "high"
+
+
 class FakeHTTPResponse:
     def __init__(self, payload: dict[str, Any], status_code: int = 200) -> None:
         self._payload = payload
@@ -2225,8 +2283,8 @@ def test_scripted_llm_transport_supports_script_variants_and_records_calls():
 
 def test_system_prompt_has_redlines_and_stays_compact():
     line_count = len(SYSTEM_PROMPT.splitlines())
-    assert line_count <= 50
-    assert len(SYSTEM_PROMPT) <= 1600
+    assert line_count <= 45
+    assert len(SYSTEM_PROMPT) <= 1500
     for phrase in (
         "hard=False",
         "dry_run_solve",

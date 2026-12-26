@@ -7,7 +7,7 @@ from typing import Any
 from ..domain.models import DomainError, RuleId, Settings
 from ..domain.presets import build_default_school_presets
 from ..domain.rules import Rule, dump_rule, dump_rule_json, parse_rule
-from ..domain.semantics import validate_pin_bounds
+from ..domain.semantics import parse_strict_bool, validate_pin_bounds
 from ..infra import fetch_all, fetch_one, get_settings
 from ..queries.views import rule_from_row
 
@@ -57,7 +57,8 @@ def delete_rule(conn: sqlite3.Connection, rule_id: RuleId) -> None:
 
 def toggle_rule(conn: sqlite3.Connection, rule_id: RuleId, *, enabled: bool) -> Rule:
     rule = get_rule(conn, rule_id)
-    updated = rule.model_copy(update={"enabled": bool(enabled)})
+    enabled_value = parse_strict_bool({"enabled": enabled}, "enabled", required=True)
+    updated = rule.model_copy(update={"enabled": enabled_value})
     if updated.enabled:
         validate_pin_bounds(updated, get_settings(conn))
     conn.execute(
