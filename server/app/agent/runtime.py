@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from datetime import datetime, timezone
 from typing import Any
 from uuid import uuid4
@@ -22,6 +23,7 @@ from ..domain import (
     ToolDefinition,
     VerifierPort,
 )
+from ..domain.ports import ProposalClaimResult
 from .guardrails import (
     audit_proposal_warnings,
     forced_dry_run_required,
@@ -86,6 +88,8 @@ class AgentRuntime:
         self.verifier_port = verifier_port
         self.transport = transport
         self.max_steps = max_steps
+        self._session_locks_guard = threading.Lock()
+        self._session_locks: dict[SessionId, Any] = {}
         self.executor = ToolExecutor(
             command_port, query_port, solver_port, verifier_port
         )
@@ -93,7 +97,21 @@ class AgentRuntime:
 
     # ---- Public API ----
 
+    def _session_lock(self, session_id: SessionId) -> Any:
+        with self._session_locks_guard:
+            lock = self._session_locks.get(session_id)
+            if lock is None:
+                lock = threading.RLock()
+                self._session_locks[session_id] = lock
+            return lock
+
     def handle_message(self, session_id: SessionId, user_message: str) -> AgentTurnResponse:
+        with self._session_lock(session_id):
+            return self._handle_message_locked(session_id, user_message)
+
+    def _handle_message_locked(
+        self, session_id: SessionId, user_message: str
+    ) -> AgentTurnResponse:
         session = self.query_port.get_session(session_id)
         if session is None:
             session = AgentSessionRecord(
@@ -293,6 +311,119 @@ class AgentRuntime:
         )
 
     def approve(self, session_id: SessionId) -> ApprovalResult:
+        with self._session_lock(session_id):
+            return self._approve_locked(session_id)
+
+    def _approve_locked(self, session_id: SessionId) -> ApprovalResult:
+        claim = getattr(self.command_port, "claim_and_apply_proposal", None)
+        if callable(claim):
+            return self._approve_atomic(session_id, claim)
+        return self._approve_legacy(session_id)
+
+    def _approve_atomic(
+        self, session_id: SessionId, claim: Any
+    ) -> ApprovalResult:
+        try:
+            result: ProposalClaimResult = claim(session_id)
+        except DomainError as exc:
+            if exc.code == "STALE_PROPOSAL":
+                raise
+            return ApprovalResult(
+                session_id=session_id,
+                approved=False,
+                applied_count=0,
+                run_id=None,
+                status="waiting_approval",
+                summary=f"应用变更失败，提案仍保留待审批：{exc}",
+            )
+        except Exception as exc:
+            return ApprovalResult(
+                session_id=session_id,
+                approved=False,
+                applied_count=0,
+                run_id=None,
+                status="waiting_approval",
+                summary=f"应用变更失败，提案仍保留待审批：{exc}",
+            )
+        if not result.claimed or result.proposal is None:
+            return ApprovalResult(
+                session_id=session_id,
+                approved=False,
+                applied_count=0,
+                run_id=None,
+                status=result.status or "idle",
+                summary="当前没有待审批的提案。",
+            )
+        applied_count = int(result.applied_count)
+        proposal = result.proposal
+        run_id: RunId | None = None
+        diff = None
+        schedule_error: dict[str, Any] | None = None
+        if proposal.auto_run_schedule:
+            try:
+                record, solve_result = self.command_port.run_schedule(
+                    base_run_id=proposal.base_run_id,
+                    note=f"agent proposal {proposal.proposal_id}",
+                )
+            except DomainError as exc:
+                schedule_error = exc.to_dict()
+                summary = _schedule_failure_summary(applied_count, schedule_error)
+            except Exception as exc:
+                schedule_error = {"code": "SCHEDULE_FAILED", "detail": str(exc)}
+                summary = _schedule_failure_summary(applied_count, schedule_error)
+            else:
+                run_id = record.run_id
+                diff = record.diff or solve_result.diff
+                summary = (
+                    f"已应用 {applied_count} 项变更，并生成排课版本 "
+                    f"{record.run_id}（{record.status}）。"
+                )
+        else:
+            summary = f"已应用 {applied_count} 项变更（未自动重排）。"
+        session = self.query_port.get_session(session_id)
+        if session is None:
+            session = AgentSessionRecord(
+                session_id=session_id,
+                status="idle",
+                messages=[],
+                pending_proposal=None,
+                updated_at=self._now(),
+            )
+        history = [dict(message) for message in session.messages]
+        if schedule_error is not None:
+            approval_summary = (
+                f"审批已完成：已批准并应用 {applied_count} 项变更，"
+                "但自动重排失败，当前课表未更新。"
+            )
+        elif run_id is not None:
+            approval_summary = (
+                f"审批已完成：已批准并应用 {applied_count} 项变更，"
+                "并已生成新的排课版本。"
+            )
+        else:
+            approval_summary = (
+                f"审批已完成：已批准并应用 {applied_count} 项变更（未自动重排）。"
+            )
+        history.append({"role": "assistant", "content": approval_summary})
+        self._persist(
+            session,
+            status="idle",
+            pending_proposal=None,
+            messages=history,
+            guardrail_cursor=len(history),
+        )
+        return ApprovalResult(
+            session_id=session_id,
+            approved=True,
+            applied_count=applied_count,
+            run_id=run_id,
+            status="idle",
+            summary=summary,
+            diff=diff,
+            schedule_error=schedule_error,
+        )
+
+    def _approve_legacy(self, session_id: SessionId) -> ApprovalResult:
         session = self.query_port.get_session(session_id)
         if (
             session is None
@@ -396,6 +527,12 @@ class AgentRuntime:
         )
 
     def reject(self, session_id: SessionId, reason: str = "") -> AgentTurnResponse:
+        with self._session_lock(session_id):
+            return self._reject_locked(session_id, reason)
+
+    def _reject_locked(
+        self, session_id: SessionId, reason: str = ""
+    ) -> AgentTurnResponse:
         session = self.query_port.get_session(session_id)
         clean_reason = (reason or "").strip()
         if session is None or session.pending_proposal is None:
