@@ -741,6 +741,13 @@ def test_user_message_path_does_not_scan_model_note_for_fuzzy(tmp_path: Path) ->
         "不要太硬性，尽量错开",
         "不必硬性，尽量错开",
         "不用必须排上午，尽量就好",
+        "不做硬性要求，尽量错开",
+        "不设硬性规则，尽量灵活一点",
+        "不搞硬性要求，尽量别排满",
+        "不强制硬性要求，尽量灵活一点",
+        "不作硬性规定，尽量错开",
+        "不当成硬性要求，尽量错开",
+        "不排成硬性规定，尽量灵活一点",
     ],
 )
 def test_negated_explicit_signal_table_blocks_hard_rule(text: str) -> None:
@@ -761,6 +768,32 @@ def test_negated_explicit_signal_table_blocks_hard_rule(text: str) -> None:
         )],
     )
     assert error is not None and error.code == GUARDRAIL_FUZZY_HARD_RULE, text
+
+
+def test_front_negation_phrases_block_hard_rule_via_fuzzy_guardrail() -> None:
+    from app.agent import has_explicit_hard_signal
+
+    for text in (
+        "不做硬性要求",
+        "不设硬性规则",
+        "不搞硬性要求",
+        "不强制硬性要求",
+        "不作硬性规定",
+    ):
+        assert has_explicit_hard_signal(text) is False, text
+        error = fuzzy_preference_guardrail(
+            ["尽量灵活一点", text],
+            [
+                Mutation(
+                    op="upsert_rule",
+                    payload=_rule_payload("agent_front_negated_hard", hard=True),
+                    summary="规则调整",
+                )
+            ],
+        )
+        assert (
+            error is not None and error.code == GUARDRAIL_FUZZY_HARD_RULE
+        ), text
 
 
 @pytest.mark.parametrize(
