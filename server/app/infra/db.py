@@ -95,6 +95,7 @@ CREATE TABLE IF NOT EXISTS schedule_runs (
   unplaced_count INTEGER NOT NULL,
   soft_penalty INTEGER NOT NULL DEFAULT 0,
   diff_json TEXT,
+  events_snapshot_json TEXT,
   seed INTEGER NOT NULL DEFAULT 42,
   note TEXT,
   is_current INTEGER NOT NULL DEFAULT 0,
@@ -104,7 +105,7 @@ CREATE TABLE IF NOT EXISTS schedule_runs (
 CREATE TABLE IF NOT EXISTS timetable (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   run_id TEXT NOT NULL REFERENCES schedule_runs(run_id) ON DELETE CASCADE,
-  event_id TEXT NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+  event_id TEXT NOT NULL,
   day INTEGER NOT NULL,
   period INTEGER NOT NULL,
   meeting_index INTEGER NOT NULL DEFAULT 0,
@@ -116,7 +117,7 @@ CREATE INDEX IF NOT EXISTS idx_v2_tt_event ON timetable(event_id);
 CREATE TABLE IF NOT EXISTS unplaced (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   run_id TEXT NOT NULL REFERENCES schedule_runs(run_id) ON DELETE CASCADE,
-  event_id TEXT NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+  event_id TEXT NOT NULL,
   missing INTEGER NOT NULL CHECK (missing > 0),
   reason TEXT NOT NULL DEFAULT ''
 );
@@ -139,6 +140,7 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 """
 
 GUARDRAIL_CURSOR_BACKFILL_MIGRATION = "guardrail_cursor_backfill_v1"
+RUN_SNAPSHOT_MIGRATION = "v2_immutable_run_snapshots_v1"
 _LEGACY_REJECT_BOUNDARY_RE = re.compile(r"^【已拒绝提案】\S+（.*）。拒绝理由：")
 _LEGACY_REJECT_ASSISTANT_PREFIX = "已拒绝提案「"
 _LEGACY_APPROVED_PREFIX = "【提案已批准】"
@@ -194,6 +196,97 @@ def _backfill_guardrail_cursors(conn: sqlite3.Connection) -> None:
             )
 
 
+def _table_has_events_fk(conn: sqlite3.Connection, table: str) -> bool:
+    rows = conn.execute(f"PRAGMA foreign_key_list({table})").fetchall()
+    return any(row["table"] == "events" for row in rows)
+
+
+def _snapshot_all_events_json(conn: sqlite3.Connection) -> str:
+    rows = conn.execute(
+        """
+        SELECT e.id, e.course_id, e.weekly_count, e.resource_demands_json,
+               e.tags_json, e.note, c.name AS course_short, c.grade AS grade
+        FROM events e JOIN courses c ON c.id = e.course_id
+        ORDER BY e.id
+        """
+    ).fetchall()
+    class_map: dict[str, list[str]] = {}
+    for r in conn.execute("SELECT event_id, class_id FROM event_classes ORDER BY rowid"):
+        class_map.setdefault(r["event_id"], []).append(r["class_id"])
+    teacher_map: dict[str, list[str]] = {}
+    for r in conn.execute("SELECT event_id, teacher_id FROM event_teachers ORDER BY rowid"):
+        teacher_map.setdefault(r["event_id"], []).append(r["teacher_id"])
+    events = [
+        {
+            "id": r["id"],
+            "course_id": r["course_id"],
+            "course_name": f"{r['grade']}·{r['course_short']}",
+            "course_short": r["course_short"],
+            "grade": r["grade"],
+            "class_ids": class_map.get(r["id"], []),
+            "teacher_ids": teacher_map.get(r["id"], []),
+            "weekly_count": r["weekly_count"],
+            "resource_demands": json.loads(r["resource_demands_json"] or "{}"),
+            "tags": json.loads(r["tags_json"] or "[]"),
+            "note": r["note"],
+        }
+        for r in rows
+    ]
+    return json.dumps(events, ensure_ascii=False)
+
+
+def _rebuild_run_detail_tables(conn: sqlite3.Connection) -> None:
+    conn.execute("DROP TABLE IF EXISTS timetable_rebuild")
+    conn.execute(
+        """
+        CREATE TABLE timetable_rebuild (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          run_id TEXT NOT NULL REFERENCES schedule_runs(run_id) ON DELETE CASCADE,
+          event_id TEXT NOT NULL,
+          day INTEGER NOT NULL,
+          period INTEGER NOT NULL,
+          meeting_index INTEGER NOT NULL DEFAULT 0,
+          duration INTEGER NOT NULL DEFAULT 1
+        )
+        """
+    )
+    conn.execute(
+        "INSERT INTO timetable_rebuild(id, run_id, event_id, day, period, meeting_index, duration) "
+        "SELECT id, run_id, event_id, day, period, meeting_index, duration FROM timetable"
+    )
+    conn.execute("DROP TABLE timetable")
+    conn.execute("ALTER TABLE timetable_rebuild RENAME TO timetable")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_v2_tt_run ON timetable(run_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_v2_tt_event ON timetable(event_id)")
+
+    conn.execute("DROP TABLE IF EXISTS unplaced_rebuild")
+    conn.execute(
+        """
+        CREATE TABLE unplaced_rebuild (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          run_id TEXT NOT NULL REFERENCES schedule_runs(run_id) ON DELETE CASCADE,
+          event_id TEXT NOT NULL,
+          missing INTEGER NOT NULL CHECK (missing > 0),
+          reason TEXT NOT NULL DEFAULT ''
+        )
+        """
+    )
+    conn.execute(
+        "INSERT INTO unplaced_rebuild(id, run_id, event_id, missing, reason) "
+        "SELECT id, run_id, event_id, missing, reason FROM unplaced"
+    )
+    conn.execute("DROP TABLE unplaced")
+    conn.execute("ALTER TABLE unplaced_rebuild RENAME TO unplaced")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_v2_unplaced_run ON unplaced(run_id)")
+
+
+def _assert_foreign_keys_clean(conn: sqlite3.Connection) -> None:
+    violations = conn.execute("PRAGMA foreign_key_check").fetchall()
+    if violations:
+        details = [tuple(row) for row in violations[:5]]
+        raise RuntimeError(f"v2 migration foreign_key_check 失败：{details}")
+
+
 def _open_connection(db_path: Path | str | None = None) -> sqlite3.Connection:
     target = Path(db_path) if db_path is not None else DEFAULT_V2_DB_PATH
     if str(target) != ":memory:":
@@ -226,6 +319,14 @@ def init_v2_db(db_path: Path | str | None = None) -> None:
                 "ALTER TABLE agent_sessions "
                 "ADD COLUMN guardrail_cursor INTEGER NOT NULL DEFAULT 0"
             )
+        run_columns = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(schedule_runs)").fetchall()
+        }
+        if "events_snapshot_json" not in run_columns:
+            conn.execute(
+                "ALTER TABLE schedule_runs ADD COLUMN events_snapshot_json TEXT"
+            )
         with transaction(conn):
             applied = conn.execute(
                 "SELECT 1 FROM schema_migrations WHERE name = ?",
@@ -238,6 +339,36 @@ def init_v2_db(db_path: Path | str | None = None) -> None:
                     "INSERT INTO schema_migrations(name) VALUES (?)",
                     (GUARDRAIL_CURSOR_BACKFILL_MIGRATION,),
                 )
+        snapshot_applied = conn.execute(
+            "SELECT 1 FROM schema_migrations WHERE name = ?",
+            (RUN_SNAPSHOT_MIGRATION,),
+        ).fetchone()
+        needs_rebuild = _table_has_events_fk(conn, "timetable") or _table_has_events_fk(
+            conn, "unplaced"
+        )
+        if snapshot_applied is None or needs_rebuild:
+            conn.commit()
+            if needs_rebuild:
+                conn.execute("PRAGMA foreign_keys = OFF")
+            try:
+                with transaction(conn):
+                    if needs_rebuild:
+                        _rebuild_run_detail_tables(conn)
+                    conn.execute(
+                        "UPDATE schedule_runs SET events_snapshot_json = ? "
+                        "WHERE events_snapshot_json IS NULL",
+                        (_snapshot_all_events_json(conn),),
+                    )
+                    _assert_foreign_keys_clean(conn)
+                    conn.execute(
+                        "INSERT OR IGNORE INTO schema_migrations(name) VALUES (?)",
+                        (RUN_SNAPSHOT_MIGRATION,),
+                    )
+            finally:
+                if needs_rebuild:
+                    conn.execute("PRAGMA foreign_keys = ON")
+            if needs_rebuild:
+                _assert_foreign_keys_clean(conn)
         defaults = Settings().model_dump()
         for k, v in defaults.items():
             conn.execute(

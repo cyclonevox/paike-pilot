@@ -1,6 +1,7 @@
 """Scheduling write commands: solve -> verify gate -> single-transaction persist."""
 from __future__ import annotations
 
+import json
 import sqlite3
 import uuid
 from pathlib import Path
@@ -126,12 +127,17 @@ class ScheduleCommands:
 
         run_id = f"run_{uuid.uuid4().hex[:12]}"
         unplaced_count = sum(u.missing for u in result.unplaced)
+        events_snapshot_json = json.dumps(
+            [e.model_dump(mode="json") for e in events],
+            ensure_ascii=False,
+        )
         try:
-            with connect_v2(self.db_path) as conn, transaction(conn):
+            with connect_v2(self.db_path, immediate=True) as conn, transaction(conn):
                 conn.execute(
                     "INSERT INTO schedule_runs(run_id, base_run_id, status, placed, "
-                    "unplaced_count, soft_penalty, diff_json, seed, note, is_current) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
+                    "unplaced_count, soft_penalty, diff_json, events_snapshot_json, "
+                    "seed, note, is_current) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
                     (
                         run_id,
                         base_run_id,
@@ -140,6 +146,7 @@ class ScheduleCommands:
                         unplaced_count,
                         result.total_soft_penalty,
                         diff.model_dump_json() if diff is not None else None,
+                        events_snapshot_json,
                         seed,
                         note,
                     ),
@@ -178,7 +185,7 @@ class ScheduleCommands:
         return record, result
 
     def revert_schedule(self, run_id: RunId) -> ScheduleRunRecord:
-        with connect_v2(self.db_path) as conn, transaction(conn):
+        with connect_v2(self.db_path, immediate=True) as conn, transaction(conn):
             row = fetch_one(
                 conn, "SELECT * FROM schedule_runs WHERE run_id = ?", (run_id,),
             )
