@@ -101,6 +101,20 @@ def _load_events(conn) -> list[Event]:
     return events
 
 
+def _events_from_snapshot(raw: str, run_id: str) -> dict[EventId, Event]:
+    try:
+        payload = json.loads(raw)
+        if not isinstance(payload, list):
+            raise ValueError("events snapshot must be a JSON list")
+        return {ev.id: ev for ev in (Event.model_validate(item) for item in payload)}
+    except (json.JSONDecodeError, TypeError, ValueError) as exc:
+        raise DomainError(
+            "CORRUPT_EVENTS_SNAPSHOT",
+            f"课表版本 {run_id} 的事件快照损坏：{exc}",
+            {"run_id": run_id},
+        ) from exc
+
+
 class SQLiteQueryService:
     """Stateless read-only query facade over a v2 SQLite database file."""
 
@@ -257,7 +271,11 @@ class SQLiteQueryService:
                 "SELECT event_id, missing, reason FROM unplaced WHERE run_id = ? ORDER BY event_id, id",
                 (rid,),
             )
-            events = {e.id: e for e in _load_events(conn)}
+            raw_snapshot = run_row.get("events_snapshot_json")
+            if raw_snapshot is not None:
+                events = _events_from_snapshot(raw_snapshot, rid)
+            else:
+                events = {e.id: e for e in _load_events(conn)}
 
         def matches(ev: Event) -> bool:
             if class_id is not None and class_id not in ev.class_ids:

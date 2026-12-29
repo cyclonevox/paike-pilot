@@ -476,13 +476,13 @@ def test_v2_sqlite_schema_cascades_transactions_and_pruning(tmp_path):
         assert len(fetch_all(conn, "SELECT * FROM timetable")) == 2
         assert len(fetch_all(conn, "SELECT * FROM unplaced")) == 2
 
-        # Deleting course cascades to events -> event_classes, event_teachers, timetable, unplaced
+        # Deleting course cascades to events -> event_classes, event_teachers; run details persist
         conn.execute("DELETE FROM courses WHERE id = 'co_7_pe'")
         assert fetch_all(conn, "SELECT * FROM events") == []
         assert fetch_all(conn, "SELECT * FROM event_classes") == []
         assert fetch_all(conn, "SELECT * FROM event_teachers") == []
-        assert fetch_all(conn, "SELECT * FROM timetable") == []
-        assert fetch_all(conn, "SELECT * FROM unplaced") == []
+        assert len(fetch_all(conn, "SELECT * FROM timetable")) == 2
+        assert len(fetch_all(conn, "SELECT * FROM unplaced")) == 2
 
         # Agent sessions
         conn.execute(
