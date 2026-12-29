@@ -18,6 +18,7 @@ from ..domain.models import (
     ResourcePoolId,
     RuleId,
     RunId,
+    SessionId,
     Settings,
     SolveResult,
     Teacher,
@@ -27,6 +28,8 @@ from ..domain.models import (
 from ..domain.ports import (
     AgentSessionRecord,
     Mutation,
+    Proposal,
+    ProposalClaimResult,
     ScheduleRunRecord,
     SolverPort,
     VerifierPort,
@@ -38,7 +41,7 @@ from ..domain.semantics import (
     parse_strict_bool,
     prepare_upsert_payload,
 )
-from ..infra import connect_v2, get_settings, init_v2_db
+from ..infra import connect_v2, fetch_one, get_settings, init_v2_db
 from ..queries.views import SQLiteQueryService
 from . import roster
 from . import rules as rule_ops
@@ -189,6 +192,62 @@ class SQLiteCommandService:
             for mutation in mutations:
                 self._apply_one(conn, mutation)
         return len(mutations)
+
+    def claim_and_apply_proposal(
+        self, session_id: SessionId
+    ) -> ProposalClaimResult:
+        """Atomically claim a waiting proposal, apply it, and clear the pending state."""
+        with connect_v2(self.db_path, immediate=True) as conn:
+            row = fetch_one(
+                conn,
+                "SELECT status, pending_proposal_json FROM agent_sessions "
+                "WHERE session_id = ?",
+                (session_id,),
+            )
+            if (
+                row is None
+                or row["status"] != "waiting_approval"
+                or not row["pending_proposal_json"]
+            ):
+                status = row["status"] if row is not None else "idle"
+                return ProposalClaimResult(
+                    claimed=False,
+                    applied_count=0,
+                    status=status,
+                    proposal=None,
+                )
+            proposal = Proposal.model_validate_json(row["pending_proposal_json"])
+            current = fetch_one(
+                conn,
+                "SELECT run_id FROM schedule_runs WHERE is_current = 1 "
+                "ORDER BY rowid DESC LIMIT 1",
+            )
+            current_run_id = current["run_id"] if current is not None else None
+            if current_run_id != proposal.base_run_id:
+                raise DomainError(
+                    "STALE_PROPOSAL",
+                    "提案已过期：生成时的基准课表版本为 "
+                    f"{proposal.base_run_id or '无'}，当前版本为 {current_run_id or '无'}；"
+                    "请拒绝该提案后重新生成。",
+                    {
+                        "proposal_id": proposal.proposal_id,
+                        "base_run_id": proposal.base_run_id,
+                        "current_run_id": current_run_id,
+                    },
+                )
+            for mutation in proposal.mutations:
+                self._apply_one(conn, mutation)
+            conn.execute(
+                "UPDATE agent_sessions SET status = 'idle', "
+                "pending_proposal_json = NULL WHERE session_id = ?",
+                (session_id,),
+            )
+            return ProposalClaimResult(
+                claimed=True,
+                applied_count=len(proposal.mutations),
+                status="idle",
+                proposal=proposal,
+            )
 
     def _apply_one(self, conn, mutation: Mutation) -> None:
         op = mutation.op

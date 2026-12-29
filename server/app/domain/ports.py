@@ -180,6 +180,15 @@ class ApprovalResult(_FrozenDTO):
     schedule_error: dict[str, Any] | None = None
 
 
+class ProposalClaimResult(_FrozenDTO):
+    """Outcome of atomically claiming and applying a pending proposal."""
+
+    claimed: bool
+    applied_count: int = Field(default=0, ge=0)
+    status: str = "idle"
+    proposal: Proposal | None = None
+
+
 # ---- Unified LLM Function-Calling Protocol ----
 
 
@@ -373,6 +382,9 @@ class CommandPort(Protocol):
         ...
 
     def apply_mutations(self, mutations: list[Mutation]) -> int:
+        ...
+
+    def claim_and_apply_proposal(self, session_id: SessionId) -> ProposalClaimResult:
         ...
 
     def run_schedule(
