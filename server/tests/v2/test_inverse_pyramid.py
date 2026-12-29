@@ -748,6 +748,10 @@ def test_user_message_path_does_not_scan_model_note_for_fuzzy(tmp_path: Path) ->
         "不作硬性规定，尽量错开",
         "不当成硬性要求，尽量错开",
         "不排成硬性规定，尽量灵活一点",
+        "不列为硬性要求",
+        "不当作硬性规则",
+        "别列为硬性要求",
+        "别当作硬性规则",
     ],
 )
 def test_negated_explicit_signal_table_blocks_hard_rule(text: str) -> None:
@@ -806,6 +810,7 @@ def test_front_negation_phrases_block_hard_rule_via_fuzzy_guardrail() -> None:
         "尽量错开，特别硬性要求数学上午",
         "无论如何必须保证数学上午",
         "必须不排周三下午",
+        "不做其他硬性限制，但体育必须排在下午",
     ],
 )
 def test_explicit_signal_table_allows_hard_rule(text: str) -> None:

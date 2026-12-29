@@ -11,6 +11,7 @@ from app.commands import SQLiteCommandService
 from app.domain import (
     ClassGroup,
     Course,
+    DomainError,
     Event,
     Placement,
     ResourcePool,
@@ -204,6 +205,44 @@ def test_run_snapshot_survives_hard_delete_event_in_query_and_export(env):
     assert data
     wb = load_workbook(io.BytesIO(data))
     assert "七年级·数学" in _summary_values(wb)
+
+
+@pytest.mark.parametrize("corrupt", ["{not-json", '{"event": "ev_math"}'])
+def test_run_snapshot_corrupt_json_raises_domain_error(env, corrupt: str):
+    env.solver.result = _result([_placement(env.math, 1, 1)])
+    record, _ = env.cmd.run_schedule()
+    with connect_v2(env.db_path) as conn:
+        conn.execute(
+            "UPDATE schedule_runs SET events_snapshot_json = ? WHERE run_id = ?",
+            (corrupt, record.run_id),
+        )
+
+    with pytest.raises(DomainError) as exc_info:
+        env.q.get_schedule(run_id=record.run_id)
+    assert exc_info.value.code == "CORRUPT_EVENTS_SNAPSHOT"
+    assert exc_info.value.details == {"run_id": record.run_id}
+
+
+def test_run_snapshot_legacy_null_falls_back_to_live_events(env):
+    env.solver.result = _result(
+        [_placement(env.math, 1, 1)],
+        [UnplacedItem(event_id="ev_pe", missing=1, reason="时段不足")],
+    )
+    record, _ = env.cmd.run_schedule()
+    with connect_v2(env.db_path) as conn:
+        conn.execute(
+            "UPDATE schedule_runs SET events_snapshot_json = NULL WHERE run_id = ?",
+            (record.run_id,),
+        )
+
+    run_record, placements, unplaced = env.q.get_schedule(run_id=record.run_id)
+    assert run_record is not None and run_record.placed == 1
+    assert [p.event_id for p in placements] == ["ev_math"]
+    assert placements[0].course_name == "七年级·数学"
+    assert placements[0].class_ids == ("cl_7_1",)
+    assert [(u.event_id, u.missing, u.reason) for u in unplaced] == [
+        ("ev_pe", 1, "时段不足")
+    ]
 
 
 OLD_SCHEMA_SQL = """
