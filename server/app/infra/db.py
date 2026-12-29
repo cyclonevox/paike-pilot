@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -293,9 +294,18 @@ def _open_connection(db_path: Path | str | None = None) -> sqlite3.Connection:
         target.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(target), check_same_thread=False)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 30000")
     conn.execute("PRAGMA foreign_keys = ON")
     if str(target) != ":memory:":
-        conn.execute("PRAGMA journal_mode = WAL")
+        for attempt in range(100):
+            try:
+                conn.execute("PRAGMA journal_mode = WAL")
+                break
+            except sqlite3.OperationalError as exc:
+                if "locked" not in str(exc) or attempt == 99:
+                    conn.close()
+                    raise
+                time.sleep(0.05)
     return conn
 
 
@@ -310,24 +320,26 @@ def init_v2_db(db_path: Path | str | None = None) -> None:
         }
         fresh_sessions_table = "agent_sessions" not in existing_tables
         conn.executescript(V2_SCHEMA)
-        session_columns = {
-            row["name"]
-            for row in conn.execute("PRAGMA table_info(agent_sessions)").fetchall()
-        }
-        if "guardrail_cursor" not in session_columns:
-            conn.execute(
-                "ALTER TABLE agent_sessions "
-                "ADD COLUMN guardrail_cursor INTEGER NOT NULL DEFAULT 0"
-            )
-        run_columns = {
-            row["name"]
-            for row in conn.execute("PRAGMA table_info(schedule_runs)").fetchall()
-        }
-        if "events_snapshot_json" not in run_columns:
-            conn.execute(
-                "ALTER TABLE schedule_runs ADD COLUMN events_snapshot_json TEXT"
-            )
-        with transaction(conn):
+        conn.commit()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            session_columns = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(agent_sessions)").fetchall()
+            }
+            if "guardrail_cursor" not in session_columns:
+                conn.execute(
+                    "ALTER TABLE agent_sessions "
+                    "ADD COLUMN guardrail_cursor INTEGER NOT NULL DEFAULT 0"
+                )
+            run_columns = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(schedule_runs)").fetchall()
+            }
+            if "events_snapshot_json" not in run_columns:
+                conn.execute(
+                    "ALTER TABLE schedule_runs ADD COLUMN events_snapshot_json TEXT"
+                )
             applied = conn.execute(
                 "SELECT 1 FROM schema_migrations WHERE name = ?",
                 (GUARDRAIL_CURSOR_BACKFILL_MIGRATION,),
@@ -336,9 +348,13 @@ def init_v2_db(db_path: Path | str | None = None) -> None:
                 if not fresh_sessions_table:
                     _backfill_guardrail_cursors(conn)
                 conn.execute(
-                    "INSERT INTO schema_migrations(name) VALUES (?)",
+                    "INSERT OR IGNORE INTO schema_migrations(name) VALUES (?)",
                     (GUARDRAIL_CURSOR_BACKFILL_MIGRATION,),
                 )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
         snapshot_applied = conn.execute(
             "SELECT 1 FROM schema_migrations WHERE name = ?",
             (RUN_SNAPSHOT_MIGRATION,),
@@ -348,10 +364,21 @@ def init_v2_db(db_path: Path | str | None = None) -> None:
         )
         if snapshot_applied is None or needs_rebuild:
             conn.commit()
-            if needs_rebuild:
-                conn.execute("PRAGMA foreign_keys = OFF")
+            foreign_keys_disabled = False
             try:
-                with transaction(conn):
+                conn.execute("PRAGMA foreign_keys = OFF")
+                foreign_keys_disabled = True
+                conn.execute("BEGIN IMMEDIATE")
+                snapshot_applied = conn.execute(
+                    "SELECT 1 FROM schema_migrations WHERE name = ?",
+                    (RUN_SNAPSHOT_MIGRATION,),
+                ).fetchone()
+                needs_rebuild = _table_has_events_fk(
+                    conn, "timetable"
+                ) or _table_has_events_fk(conn, "unplaced")
+                if snapshot_applied is not None and not needs_rebuild:
+                    conn.rollback()
+                else:
                     if needs_rebuild:
                         _rebuild_run_detail_tables(conn)
                     conn.execute(
@@ -364,11 +391,14 @@ def init_v2_db(db_path: Path | str | None = None) -> None:
                         "INSERT OR IGNORE INTO schema_migrations(name) VALUES (?)",
                         (RUN_SNAPSHOT_MIGRATION,),
                     )
+                    conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
             finally:
-                if needs_rebuild:
+                if foreign_keys_disabled:
                     conn.execute("PRAGMA foreign_keys = ON")
-            if needs_rebuild:
-                _assert_foreign_keys_clean(conn)
+                    _assert_foreign_keys_clean(conn)
         defaults = Settings().model_dump()
         for k, v in defaults.items():
             conn.execute(
