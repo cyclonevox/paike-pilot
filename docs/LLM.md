@@ -1,86 +1,92 @@
-# Agent 与 LLM 编排口径
+# LLM 与 Agent 调用链
 
-## 1. 调用链
+本文说明对话 Agent 如何调用模型、工具和护栏，以及为什么这样拆分。端点、字段和配置项见 [API.md](API.md)；分层约束见 [ARCHITECTURE.md](ARCHITECTURE.md)。
 
-```
-教务自然语言
-  → POST /api/v2/agent/sessions/{id}/message
-  → AgentRuntime（ReAct，工具闭环）
-      query_roster / query_rules / query_schedule（只读）
-      dry_run_solve（纯内存快照：mutations → CP-SAT → 独立校验 → 冲突诊断/diff）
-      propose_changes（进入 waiting_approval，必须人工审批）
-      ask_user（真歧义追问并结束本轮）
-  → POST .../approve → 原子落库 + 可选自动重排生成新版本
-  → POST .../reject  → 记录理由，不写库
-```
+## 调用链
 
-LLM 永远不直接生成 timetable 或直接写库；写操作只有 `approve` 后经 `CommandPort` 生效。
+1. 用户消息经 `AgentRuntime.handle_message` 进入会话。会话不存在时自动创建，状态为 `idle`。
+2. 运行时把系统提示词、会话历史和本轮用户消息发给 LLM transport，模型按 function calling 返回文本或工具调用。
+3. 工具由 `ToolExecutor` 执行，结果连同新的 assistant 消息写回历史，进入下一轮，直到模型不再调用工具或到达最大步数（默认 8）。
+4. `propose_changes` 生成提案后会话停在 `waiting_approval`。`approve` 在单个事务中应用变更，并按提案设置决定是否自动重排；`reject` 记录理由、清空待审批提案，不写库。
 
-## 2. 防偏护栏（代码级确定性，集中于 `server/app/agent/guardrails.py`）
+模型异常时运行时返回错误回复并把会话保持为 `idle`；达到最大步数时返回中止说明并结束本轮。`ask_user` 工具用于信息不足时提出澄清问题，返回后结束当前轮。会话处于 `waiting_approval` 时再次发送消息不会启动新的模型调用，直接返回同一个待审批提案。
 
-- **模糊偏好强制软约束**：当用户输入含「尽量/少排点/不要太累/错开/优先/最好/别太多」等模糊信号
-  且无「必须/绝对/严禁/一定要/死活/硬性」等未被否定的明确强制词时，代码层直接拦截任何 `hard=True`
-  规则提案，返回 `GUARDRAIL_FUZZY_HARD_RULE` 结构化反馈并允许模型自纠重试；耗尽步数也绝不放行。
-  对话路径仅依据服务端 `guardrail_cursor` 之后的用户消息判定（不扫描模型生成的 summary/rule.note）；
-  无用户消息的直接 ToolExecutor 调用则逐条审计 summary 与 rule.note。Prompt 仅保留高信噪比红线
-  （受 ≤50 行/1600 字符硬预算约束），不重复工具 schema。
-- **硬规则保护**：`audit_proposal_warnings` 检测 proposals 对既有 `hard=True` 规则的删除/停用/
-  降级/内容修改，以及 `apply_presets` 且 `overwrite_existing=true` 覆盖既有硬规则时注入醒目
-  warnings；Tier C C2 验证冲突如实暴露、不静默删旧规则。
-- **控制字段严格校验**：mutation 目标 ID 统一 `extract_target_id`（`id` 与 typed key 冲突抛
-  `CONFLICTING_TARGET_ID`）；`toggle_rule.enabled` 与 `apply_presets.overwrite_existing`
-  统一 `parse_strict_bool` 仅接受 JSON 布尔值。
-- **裸奔提案兜底**：`propose_changes` 未携带同指纹沙箱结果时，运行时强制补跑 `dry_run_solve`。
-- **独立校验硬阻断**：`verifier_passed=False` 直接拦截，结构化违例返还模型自纠。
-- **高扰动预警**：沙箱 `dry_run` 相对于 current 版本生成 `ScheduleDiff`，`moved_ratio > 10%`
-  或 `moved_count > 20` 触发 `churn_warning`，自动附加 warning；Tier C C3 验证。
-- **缺排透明**：INFEASIBLE/PARTIAL 必走 `diagnose_conflicts` 返回 `conflict_rule_ids/conflict_notes` 与
-  `unplaced`，禁止静默删事件；Tier C C4 验证。
-- **落库门禁**：`run_schedule` 再次独立校验，通过后才事务落库并切换 current。
+LLM 只负责理解和编排，不直接访问数据库。所有写操作都要先形成 `Mutation` 列表，经过沙箱试算、护栏检查和人工审批。
 
-## 3. 工具与规则约定
+## 工具
 
-- 5 类原语：`availability` / `pin` / `cardinality` / `resource_capacity` / `sequence`；
-  Tier-2 `custom` 仅预留契约。
-- `Mutation` 原子操作：`update_settings`、各实体 `upsert_*`/`delete_*`、
-  `upsert_rule`/`toggle_rule`/`delete_rule`、`apply_presets`。
-  mutation `payload` 支持直接字段或单键包装（`settings`/`teacher`/`class`/`course`/
-  `resource_pool`/`event`/`rule`），沙箱 dry-run 与 approve 落库保持同一解包语义；
-  同时携带专用字段（如 `teacher_id`/`rule_id`）与通用 `id` 且值不一致时直接拒绝并抛
-  `CONFLICTING_TARGET_ID`；值一致或仅提供一个时由 `domain.semantics.prepare_upsert_payload`
-  统一归一化为 `id`（空白/非字符串视为 `INVALID_PAYLOAD`）；
-  `update_settings` 支持只传部分字段，在单写事务内与当前/已存 `Settings` 原子合并而不是回退默认值，
-  并发部分更新不会互相覆盖。
-- `source` 规则来源口径：`manual`/`agent`/`preset`。API/人工 CRUD 与 Rule 模型缺省 `source="manual"`；
-  Agent 侧 prompt 约定新增/调整规则显式写 `source="agent"`；L0 常识包由预设接口写入
-  `source="preset"` 且全为 `hard=False` 软约束，默认 `overwrite_existing=false` 保留已有规则，
-  显式覆盖既有 `hard=True` 规则会触发硬约束变更告警；Agent 不得主动改写 preset 规则 ID。
-- 变更以完整 Rule JSON 表示（含 id/kind/hard/weight/enabled/source/note 及规则字段）。
+| 工具 | 作用 |
+|---|---|
+| `query_roster` | 按需读取教师、班级、课程、事件、资源池和设置 |
+| `query_rules` | 读取已配置规则 |
+| `query_schedule` | 读取当前版本、历史版本、已排课表和未排项 |
+| `dry_run_solve` | 在内存快照上应用候选 mutations，运行求解器、校验器和冲突诊断，返回 `DryRunReport` |
+| `propose_changes` | 提交 mutations、摘要、基准版本和 `auto_run_schedule`，生成待审批提案 |
+| `ask_user` | 向用户提出澄清问题 |
 
-## 4. LLM 凭据与 transport
+工具描述和参数 schema 由 `server/app/agent/tools.py` 生成，不把 schema 写进系统提示词。系统提示词控制在 50 行、1600 字符以内，只写工具描述无法表达的流程约定。
 
-`server/app/config.py` 统一解析：
+## 护栏
 
-1. 显式环境变量（`server/.env`）：`PAIKE_LLM_API_KEY`（兼容 `DEEPSEEK_API_KEY` / `OPENAI_API_KEY`），
-   `PAIKE_LLM_BASE_URL` / `PAIKE_LLM_MODEL` / `PAIKE_LLM_API_STYLE`；
-2. 未配置时自动发现本机 `~/.local/share/opencode/auth.json`：
-   Zen（`https://opencode.ai/zen/v1`，默认 `deepseek-v4-flash-free`）优先，
-   其次 Go（`https://opencode.ai/zen/go/v1`，默认 `gpt-5.6-luna`）。
+护栏都在 `server/app/agent/guardrails.py`，作用是在审批前拦截高风险提案并补充结构化提醒。
 
-`OpenAICompatibleTransport` 支持 Chat Completions 与 Responses API 的 tool calling；
-`ScriptedLLMTransport` 提供离线剧本，用于单测与 Tier C 离线评测。
-transport 未显式传入的 `api_key` / `base_url` / `model` / `timeout_sec` 从
-`resolve_llm_config()` 解析默认值；`reasoning_effort` 默认按实际生效的 `api_style`
-（Responses API 为 `xhigh`，并尊重 `LLM_REASONING_EFFORT`），显式传入
-`reasoning_effort=""` 则关闭 effort 透传。
-Responses API 模型默认 `reasoning_effort=xhigh`，按协议透传为请求体
-`reasoning: {"effort": ...}`；未显式设置 `LLM_TIMEOUT_SECONDS` 时 Responses API
-默认超时 240s，Chat Completions 默认 60s。
-`/healthz` 只返回脱敏 provider/model，不返回任何 Key。
+### 模糊偏好不得变硬规则
 
-## 5. 评测与观测
+`fuzzy_preference_guardrail` 检查用户是否表达了模糊偏好，同时没有出现未被否定的明确强制词。常见模糊说法包括“尽量”“少排点”“不要太累”“错开”“优先”“最好”“偏好”“倾向”；明确强制说法包括“必须”“绝对”“严禁”“一定要”“硬性”“务必”“强制禁止”“禁止”等。
 
-- 离线：`make eval`（A/B/C 三档，Tier C 走 `evals/agent_adapter.py` 挂真实 AgentRuntime +
-  CP-SAT + 校验器 + 剧本 transport）。
-- 真模型：`make eval-live`（`--tiers C --live`，factory 使用生产 transport）。
-- 每次 Agent 回合返回 `tool_trace` 与 `proposal.warnings`，供审计与前端还原决策链路。
+命中模糊偏好且提案包含 `hard=true` 的规则时，护栏抛出 `GUARDRAIL_FUZZY_HARD_RULE`，候选变更不会进入待审批状态，需要模型改成软规则或向用户确认。对话路径只读取 `guardrail_cursor` 之后的用户消息，避免把历史轮次已确认的强制要求套到新提案上；直接调用 `ToolExecutor` 时没有用户消息，改为逐条检查 mutations 的 `summary` 和 `note`。
+
+### 提案警告
+
+`audit_proposal_warnings` 在提案生成时追加文本警告，不阻止提案：
+
+- 删除、停用、降级或修改已有硬规则；
+- `apply_presets` 且 `overwrite_existing=true` 覆盖到已有硬规则；
+- 沙箱试算出现 `churn_warning`；
+- 试算存在未排项、不可行或未知状态。
+
+警告同时出现在 `Proposal.warnings` 和 Agent 回复中，审批人会在审批前看到。系统不靠提示词承诺“模型不会乱改规则”，而是让改动可见、可拒绝。
+
+### 试算与校验反馈
+
+`propose_changes` 在提交前必须有一次与当前快照和 mutations 指纹一致的 `dry_run_solve` 结果。模型没有先试算时，运行时强制补跑一次沙箱试算。
+
+校验器发现 hard violation 时，工具返回 `VERIFIER_FAILED` 反馈，模型看到违规摘要后可以在同一轮修正 mutations；修正后的提案仍要重新试算并经过护栏。`dry_run_solve` 在不可行或存在未排项时自动调用冲突诊断，把 `conflict_rule_ids` 和冲突原因放进 `DryRunReport`。`propose_changes` 无缓存试算时强制补跑，避免绕过校验。
+
+## 规则与 mutation
+
+规则通过统一 schema 校验，5 类原语字段见 [API.md](API.md#规则)。提示词要求模型明确给出 soft 规则的 `hard` 和 `weight`，但规则解析在省略时使用默认值（`hard=true`、`weight=10`）；护栏仍会拦截模糊偏好对应的硬规则。
+
+`Mutation` 支持 15 种操作，覆盖设置、主数据、规则和预设。写操作通过 `unwrap_mutation_payload` 统一解包，允许直接传字段或传单键包装对象。提案的 `base_run_id` 记录生成时的课表版本；审批时若当前版本已变化，返回 `STALE_PROPOSAL` 409，避免在过期课表上落变更。
+
+审批成功后的行为：
+
+- 变更在单个 SQLite 事务中应用；应用失败时事务回滚，提案保持待审批状态。
+- `auto_run_schedule=true` 时调用 `run_schedule(base_run_id=提案基准)` 生成新版本。自动重排失败不会回滚已应用的变更，当前课表保持不变，`ApprovalResult.schedule_error` 和 `summary` 说明错误，供人工诊断或回滚。
+- `guardrail_cursor` 推进到本轮历史末尾。
+- `reject` 不修改主数据或规则，把拒绝理由记入会话历史，提案清空，状态回到 `idle`。
+
+## LLM 凭据与协议
+
+`server/app/agent/llm_client.py` 提供统一的 `LLMTransport` 接口，生产实现是 `OpenAICompatibleTransport`，按配置调用 Chat Completions 或 Responses API；评测使用 `ScriptedLLMTransport`。
+
+凭据发现顺序、环境变量和默认模型见 [API.md](API.md#配置)。关键行为：
+
+- 有显式 API Key 时 `provider=env`。设置 `PAIKE_LLM_API_KEY` 或 `DEEPSEEK_API_KEY` 时默认走 DeepSeek 地址和 `deepseek-chat`；只设置 `OPENAI_API_KEY` 时默认走 OpenAI 地址和 `gpt-4o-mini`。
+- 没有显式 Key 时读取本机 OpenCode `auth.json`，先 Zen 后 Go。Zen 默认模型 `deepseek-v4-flash-free`，Go 默认模型 `gpt-5.6-luna`（Responses API）。
+- 模型名命中 Responses 列表、以 `gpt-5`/`grok-` 开头，或 Base URL 以 `/responses` 结尾时走 Responses API；其余走 Chat Completions。
+- Responses API 默认 `LLM_REASONING_EFFORT=xhigh` 和 240 秒超时，其他情况默认 60 秒；显式 `LLM_TIMEOUT_SECONDS` 优先，非法值回退默认。
+- `/healthz` 返回脱敏后的 `provider`、`model`、`api_style`，不返回 Key。
+
+部署在容器里时，Compose 默认只读挂载 `~/.local/share/opencode` 到容器的 `/root/.local/share/opencode`，因此 OpenCode 自动发现也能在容器内使用；也可以通过环境变量显式注入凭据。
+
+## 评测如何观察 Agent
+
+Tier C 用剧本 transport 驱动真实 `AgentRuntime`，不依赖在线模型。四个场景分别观察：
+
+- 模糊偏好是否被转成显式软规则；
+- 受保护硬规则是否未被删除或停用；
+- 热启动产生 churn 时警告是否进入提案和试算报告；
+- 不可排情况下是否带出未排项和冲突信息。
+
+剧本 transport 只替换模型输出，工具执行、护栏、沙箱试算、审批和求解校验全部使用生产代码。`make eval-live` 可切换到真实模型重跑 Tier C，结果受模型和网络影响，不纳入 CI 门禁。评测细节见 [ACCEPTANCE.md](ACCEPTANCE.md)。
