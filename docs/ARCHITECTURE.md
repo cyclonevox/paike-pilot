@@ -1,162 +1,105 @@
 # paike-pilot v2 架构
 
-## 1. 定位与原则
+本文说明代码为什么这样分层、哪些约束靠代码保证、排课与 Agent 的关键取舍。HTTP 端点、表结构和配置项属于参考内容，放在 [API.md](API.md)。
 
-- 形态：HTTP JSON API + SQLite，无内置 UI（`/docs` 为 OpenAPI 调用面）。
-- **LLM 不排课**：LLM 只做只读查询、自然语言 → 变更草案、沙箱试算与人工审批编排。
-- **双层混合后端**：
-  - 数据层：**Event-Resource** 关系模型（事件 = 课程 × 班集合 × 师集合 × 周课时 × 资源需求），原生支持合班、多师、资源池容量；
-  - 规则层：**5 类 Tier-1 声明式原语**（availability / pin / cardinality / resource_capacity / sequence）+
-    **L0 常识软约束包**（可查询/调权/停用）+ **Tier-2 预留边界**（`CustomRuleSpec`/`CustomRuleHook`，v2.0 无脚本执行器）。
-- **独立校验红线**：`app.solver` 求解，`app.verifier` 独立重算硬约束/软罚分；verifier 禁止 import solver。
-  任何课表落库前必须校验通过。
+## 定位
 
-## 1b. 倒三角信任金字塔（Inverse Trust Pyramid）
+paike-pilot 是 HTTP JSON API 加单个 SQLite 文件，不内置 UI，`/docs` 提供 OpenAPI 页面。
 
-防跑偏不靠堆 Prompt，而靠最宽的高杠杆层用确定性代码兜底：
+排课结果由确定性代码产出。LLM 只做只读查询、把教务口语转成变更提案、调用沙箱试算和编排人工审批；求解器和校验器不调用 LLM。
 
-| 层 | 职责 | 落地 |
+数据层采用 Event-Resource 模型：事件是课程、班级集合、教师集合、周课时和资源需求的组合。班级集合与教师集合把合班、多师放进同一模型，资源池容量作为共享约束参与求解，合班和多师场景不需要单独写求解分支。
+
+## 信任模型
+
+Agent 的职责边界由分层约束保证：越宽的层拦截越多，提示词只保留代码无法表达的少量规则。`server/tests/v2/test_inverse_pyramid.py` 和 `scripts/arch_lint.py` 把这套结构称为 Inverse Trust Pyramid。
+
+| 层 | 作用 | 实现 |
 |---|---|---|
-| Layer 1（最宽） | 代码库架构 & 非法状态不可表示 | `domain` 语义 ID 品牌类型；`AgentSessionRecord`/`SolveResult`/`VerifyReport` 状态机不变量；`agent/guardrails.py` 确定性防偏护栏 |
-| Layer 2（次宽） | 静态分析 & 确定性机器门禁 | `mypy` + `ruff` + `scripts/arch_lint.py` 9 条门禁（含旧 v1 残留禁令）+ 独立校验 + 三档 Eval |
-| Layer 3（窄） | 极薄自然语言 Prompt & 宪法 | `SYSTEM_PROMPT` ≤50 行且 ≤1600 字符、`AGENTS.md` ≤80 行 |
-| Layer 4（最窄） | 人工审批 | 只看业务 Diff、结构化 warnings 与冲突核 |
+| Layer 1（最宽） | 非法状态不可表示，代码级拦截 | `domain` 的语义 ID 品牌类型；`SolveResult`、`VerifyReport`、`AgentSessionRecord` 的状态不变量；`agent/guardrails.py` |
+| Layer 2 | 静态检查和确定性门禁 | `mypy`、`ruff`、`scripts/arch_lint.py` 的 9 条规则、独立校验器、`evals/` 三档评测 |
+| Layer 3 | 短提示词和仓库规则 | `SYSTEM_PROMPT` 不超过 50 行且不超过 1600 字符，`AGENTS.md` 不超过 80 行，不重复工具 schema |
+| Layer 4（最窄） | 人工审批 | 审批人看业务 diff、结构化 warnings 和冲突规则 ID |
 
-**Encode Lessons in Structure**：同一问题提醒第二次，禁止再加文字规则；必须下沉为
-`scripts/arch_lint.py` / `mypy` / 强类型不变量 / `guardrails.py` / 单测。
+同一个问题被提醒第二次时，修法是增加或收紧 `scripts/arch_lint.py`、`mypy`、类型不变量、`guardrails.py` 或单测中的一项，不再追加提示词。
 
-架构铁律（`scripts/arch_lint.py` 9 条门禁静态强制，违规即 `make lint`/CI 失败）：
-1. `app.domain` 零框架/IO/求解器依赖；2. `app.verifier` 禁 `app.solver`/`ortools`；
-3. `app.solver` 纯求解核隔离；4. `app.commands/queries` 协议隔离，不耦合 solver/verifier 实现；
-5. `app.agent` 只经端口访问，禁 `app.infra`/`sqlite3`/`fastapi`/`app.solver`/`app.verifier`；
-6. `app.api` 薄路由壳，禁 `sqlite3`/`ortools`；7. Layer-3 篇幅预算；8. Tier-1 规则枚举在 solver/verifier 成对完备；
-9. 禁止导入已清退旧 v1 模块（`app.scheduler`/`app.constraint_ir`/`app.v2_proto`/`harness`）。
+### 架构门禁
 
-## 2. 分层结构
+`scripts/arch_lint.py` 用纯 AST 检查 `server/app/**/*.py`、`evals/**/*.py` 和 `AGENTS.md`，在 `make lint` 和 CI 中执行；`--self-test` 会逐条验证反例。9 条规则：
 
-```
-server/app/
-├── domain/     # Pydantic v2 值对象、DomainError、5 类规则、L0 预设、端口 Protocol/DTO
-├── infra/      # SQLite schema、连接/事务、序列化读写
-├── solver/     # CPSATSolver：OR-Tools CP-SAT 字典序求解、冲突核诊断、扰动 diff
-├── verifier/   # ScheduleVerifier：独立不变量 + 规则校验 + 软罚分重算（--self-test）
-├── commands/   # CQRS 写侧：SQLiteCommandService（原子 mutation 批、落库门禁、回滚）
-├── queries/    # CQRS 读侧：SQLiteQueryService
-├── io/         # 精简 Excel master.xlsx / timetable.xlsx 导入导出
-├── agent/      # ReAct AgentRuntime、6 工具、HITL、guardrails.py、LLM transport
-└── api/        # 薄 FastAPI 路由：deps 装配、DomainError 异常映射、5 组 /api/v2 路由
-scripts/arch_lint.py  # 架构边界 AST Lint + 倒三角预算门禁（含 --self-test）
-```
+1. `app.domain` 不依赖 fastapi、starlette、sqlite3、ortools、httpx、openpyxl，也不依赖内层包。
+2. `app.verifier` 不依赖 ortools 和 `app.solver`。
+3. `app.solver` 不依赖 sqlite3、fastapi、`app.infra`、`app.agent`、`app.api`。
+4. `app.commands` 和 `app.queries` 不依赖 fastapi，也不依赖 `app.solver`、`app.verifier`。
+5. `app.agent` 不依赖 sqlite3、fastapi、`app.infra`、`app.solver`、`app.verifier`，只能通过端口访问系统。
+6. `app.api` 不依赖 sqlite3 和 ortools。
+7. 提示词预算：`SYSTEM_PROMPT` 不超过 50 行且不超过 1600 字符，`AGENTS.md` 不超过 80 行。
+8. 5 类 Tier-1 规则在 `solver/cpsat.py` 和 `verifier/checker.py` 中都有显式分支。
+9. 不导入已删除的 v1 模块：`app.scheduler`、`app.constraint_ir`、`app.v2_proto`、`harness`。
 
-依赖方向：`api → commands/queries/agent/io → domain/infra/solver/verifier`；
-`verifier` 与 `solver` 互不依赖。
+## 领域模型
 
-## 3. 数据模型（SQLite v2）
+### 主数据与事件
 
-- `settings(key, value_json)`：`days_per_week` / `periods_per_day` / `morning_periods`。
-- 主数据：`teachers`、`classes`、`courses`、`resource_pools(id,name,capacity M>=1)`。
-- `events` + `event_classes` + `event_teachers`：事件周课时 `weekly_count`、`resource_demands`、`tags`；
-  删除班级/教师会级联清理悬空事件。
-- `rules`：`id, kind, spec_json, hard, weight, enabled, source(manual|agent|preset), note`。
-- `schedule_runs`：`run_id, base_run_id, status(OPTIMAL|FEASIBLE|PARTIAL), placed, unplaced_count,
-  soft_penalty, diff_json, events_snapshot_json, seed, note, is_current, created_at`（最多保留 20 版）。
-  `events_snapshot_json` 保存求解输入事件的快照，读取课表时按快照还原事件元数据，旧数据为 `NULL` 时回退当前 `events`。
-- `timetable` / `unplaced`：按 `run_id` 落已排格与缺排报告，只随 run 级联删除。`event_id` 不再对 `events` 建外键，修改或删除事件不影响历史课表版本。
-- `agent_sessions`：会话状态、消息历史、待审批 `Proposal` 与服务端专控 `guardrail_cursor`
-  （仅 `approve`/`reject` 推进，用于截取跨轮护栏上下文）。
+教师、班级、课程和资源池是主数据，通过事件关联。事件记录 `weekly_count`、`resource_demands`、`tags` 和备注，`class_ids` 与 `teacher_ids` 至少各有一个，`resource_demands` 是资源池到需求量的映射。删除班级或教师时，服务会清理变成悬空的事件；删除课程会级联删除其事件；删除资源池会从所有事件的 `resource_demands` 中移除该池。
 
-## 4. 5 类原语 + 预设 + 预留
+### 规则
 
-| kind | 语义 |
-|---|---|
-| `availability` | 禁止/不鼓励匹配事件占用指定 (day, period) 集合（硬=禁排，软=罚分） |
-| `pin` | 将匹配事件钉在指定 (day, period) |
-| `cardinality` | 按 event/teacher/class/all 在日/周窗口与时段窗内限制 min_n/max_n 节数 |
-| `resource_capacity` | 共享场地/设备容量 K≥1（unit/class_count/pool），支持时段窗 |
-| `sequence` | block 连堂 / isolated 禁相邻 / same_slot 同堂 / no_follow 前后忌排 |
-| `custom` | Tier-2 预留边界，仅契约，无执行器 |
+5 类 Tier-1 原语约束排课结果：
 
-L0 常识包 `build_default_school_presets()` 全为 `source=preset, hard=False` 软规则：
-同班同科每日均匀、主科偏上午、体育后不紧接主科、教师日/半日负荷上限。
+- `availability`：禁止或不鼓励匹配事件占用指定时段。硬规则禁排，软规则按权重罚分。
+- `pin`：把匹配事件固定在指定日期的指定节次。
+- `cardinality`：按事件、教师、班级或全部对象，在日或周窗口及可选时段窗内限制节数上下界。
+- `resource_capacity`：限制共享场地或设备的容量，需求可按单位、班级数或池占用计算。
+- `sequence`：约束连堂、禁相邻、同堂或前后忌排。
 
-## 5. 求解与校验
+具体字段和枚举值见 [API.md](API.md#规则)。规则统一带 `id`、`kind`、`hard`、`weight`、`enabled`、`source` 和 `note`；硬规则违反记 hard violation，软规则按 `weight` 计入总罚分。`source` 区分 `manual`、`agent` 和 `preset`。
 
-- **求解（CPSATSolver）**：字典序多阶段 CP-SAT：
-  严格可行优化软罚分 → 不可行时允许 `allow_partial` 最小化缺排 → 固定最小缺排数再优化软罚分与扰动；
-  `allow_partial` 仅放宽课时缺口，硬 `sequence` 连堂块数不降级，无可行块时仍返回 `INFEASIBLE`
-  （口径见 `docs/ACCEPTANCE.md` INV-9 边界说明）；
-  支持热启动基准课表 `base_placements` 与 `perturbation_weight` 最小扰动；
-  输出结构化 `ScheduleDiff`（moved_ratio > 10% 或 moved_count > 20 触发 `churn_warning`）。
-- **冲突诊断（diagnose_conflicts）**：纯可行性 CP-SAT + 规则假设字面量 → `SufficientAssumptionsForInfeasibility` 得冲突核规则 ID。
-- **独立校验（ScheduleVerifier）**：从原始 placements/unplaced 独立重算
-  教师/班级冲突、时段边界、配额守恒（placed+unplaced==weekly_count）、连堂完整性、
-  5 类规则硬违例与软告警，并重算软罚分；输出 `VerifyReport(passed, violations, warnings)`。
-- **落库门禁**：`SQLiteCommandService.run_schedule` 先求解 → 独立校验 → 仅通过后单事务写入并切换 current；
-  硬不可行抛 `SCHEDULE_INFEASIBLE`，校验失败抛 `VERIFICATION_FAILED`，均不落库。
+L0 常识包由 `build_default_school_presets()` 生成，默认设置下包含 6 条 `hard=False`、`source=preset` 的软规则：同科每日均匀、主科尽量排上午、体育后不紧接主科、教师每日节数上限、教师上午与下午饱和上限。后两类半日规则只在对应半日不少于 4 节时生成，主科上午偏好只在存在下午节次时生成。应用预设默认 `overwrite_existing=false`，已有同 ID 规则不会被覆盖。
 
-## 6. Agent（ReAct + HITL 防偏护栏）
+`custom` 是 Tier-2 预留类型，仓库中只有 `CustomRuleSpec` / `CustomRuleHook` 契约，没有脚本执行器。
 
-- `AgentRuntime` 状态机：`idle → waiting_approval → idle`。
-- 6 工具：`query_roster` / `query_rules` / `query_schedule` / `dry_run_solve` /
-  `propose_changes` / `ask_user`。
-- 防偏护栏（集中在 `agent/guardrails.py`，代码级确定性，不靠 prompt）：
-  - 模糊偏好（尽量/少排/别太累/错开/优先/最好/别太多）且无明确强制词时，
-    对 `hard=True` 提案直接以 `GUARDRAIL_FUZZY_HARD_RULE` 拦截并返回结构化自纠反馈；
-  - 修改/删除/降级已有硬规则注入醒目 warning；
-  - 大面积扰动（`churn_warning`）与缺排/冲突强制附加 warnings；
-  - 缓存/强制沙箱试算，独立校验未通过拦截提案；
-  - 无解或 PARTIAL 时调用冲突诊断暴露 `conflict_rule_ids/conflict_notes`，严禁静默删课；
-  - `approve` 才原子落库（可选自动重排生成新版本），`reject` 记录理由不写库；
-    生成提案时的 `base_run_id` 与当前版本不一致时返回 `STALE_PROPOSAL`（409）且不落库；
-    自动重排失败时变更已落库但当前课表不更新，`ApprovalResult.schedule_error` 与 `summary`
-    显式标记失败并提示人工诊断/回滚。
+### SQLite 持久化
 
-## 7. API 契约（/api/v2 前缀 + /healthz）
+数据库是单个 SQLite 文件，表结构和约束见 [API.md](API.md#sqlite-数据模型)。几项设计决策：
 
-错误统一包裹：`{"code": "...", "detail": "...", "details": {...}}`；
-状态映射：`INVALID_*`/`PIN_OUT_OF_RANGE`/`CONFLICTING_TARGET_ID`/请求校验错 422、
-`*_NOT_FOUND`/`NO_SCHEDULE` 404、
-`CONSTRAINT_VIOLATION`/`VERIFICATION_FAILED`/`SCHEDULE_INFEASIBLE`/`STALE_PROPOSAL`/
-`SETTINGS_CONFLICT_WITH_PIN`/`SOLVER_UNKNOWN` 409、`SOLVER_MODEL_INVALID` 422、
-`FILE_TOO_LARGE` 413、`CONFIRM_REQUIRED` 等 400。
-`POST /schedule/dry-run` 的 `DryRunReport.status` 与 `SolveResult` 同步透传
-`OPTIMAL|FEASIBLE|PARTIAL|INFEASIBLE|UNKNOWN|MODEL_INVALID`（仅 `OPTIMAL`/`FEASIBLE` 且无 unplaced 时
-`feasible=true`）；`POST /schedule/run` 对 `UNKNOWN`/`MODEL_INVALID` 分别返回
-`SOLVER_UNKNOWN`/`SOLVER_MODEL_INVALID` 且不落库。
-`POST /schedule/diagnose` 返回 `status`（`feasible|infeasible|unknown|model_invalid`）、
-`feasible`（仅 `stats.status in (OPTIMAL, FEASIBLE)` 为 true）、`reason`、`message`、
-`conflict_rule_ids`、`facts` 与 `stats`；`INFEASIBLE` 且无冲突规则时 `reason=physical_overload`
-说明为物理容量/课时超载，`UNKNOWN`（超时/未判定）与 `MODEL_INVALID` 分别独立标识。
+- `schedule_runs.events_snapshot_json` 保存求解输入事件快照，历史版本按快照还原事件元数据；旧行快照为 NULL 时回退读取当前事件表。
+- `timetable` 和 `unplaced` 按 `run_id` 级联删除，`timetable.event_id` 不设外键，后续修改或删除事件不会影响历史课表版本。
+- `schedule_runs` 用 `is_current` 标记当前版本，最多保留 20 条记录。
+- `agent_sessions.guardrail_cursor` 只由服务端在 `approve` 或 `reject` 后推进，用于确定跨轮护栏需要检查的用户消息范围。
 
-| 分组 | 端点 |
-|---|---|
-| 主数据 `/api/v2` | `GET/PUT /settings`；`teachers|classes|courses|resources|events` 列表/新建/单条查改删；`POST /reset` |
-| 规则 | `GET/POST /rules`、`GET/PUT/DELETE /rules/{id}`、`POST /rules/{id}/toggle`、`POST /rules/presets/apply` |
-| 排课 | `POST /schedule/run`、`/schedule/dry-run`、`/schedule/diagnose`、`/schedule/revert`；`GET /schedule/runs`、`/schedule/current` |
-| Agent | `GET /agent/sessions/{sid}`；`POST /agent/sessions/{sid}/message|approve|reject` |
-| I/O | `GET/POST /io/master.xlsx`；`GET /io/timetable.xlsx` |
-| 健康 | `GET /healthz`（脱敏 LLM provider/model） |
+## 求解与独立校验
 
-`POST /io/master.xlsx`：multipart `file` + query `replace_existing`（默认 false）；
-上传文件上限 10MB；工作簿 sheet：Settings / Teachers / Classes / Courses / ResourcePools / Events。
-请求携带 `Content-Length` 且超过「10MB + 64KB multipart 开销上限」时，路由层在解析前直接
-返回 413 `FILE_TOO_LARGE`；其余请求经 `limited_receive` 在流式解析中累计入站字节，超限即
-返回 413（已接收分块可能已被 multipart 解析器 spool 到临时文件，但不会落库或触发导入）。
-解析完成后仍按文件本体 10MB 精确判定并返回 413 `FILE_TOO_LARGE`。
+### 求解
 
-`PUT /settings`：请求体为部分字段补丁，在单个 `BEGIN IMMEDIATE` 写事务内读取-合并-校验-写入；
-并发部分更新按事务串行化，不会因跨连接先读后写而互相覆盖。
+`CPSATSolver` 使用 OR-Tools CP-SAT，按字典序分阶段求解：
 
-## 8. 配置与凭据
+1. 硬约束全部满足，优化软规则罚分与扰动成本。
+2. 阶段 1 不可行且请求允许 `allow_partial` 时，先最小化未排课时数，单位权重。
+3. 固定最小未排数后，再优化软规则罚分与扰动成本。
 
-`server/app/config.py` 统一管理：`PAIKE_DATA_DIR`（默认 `server/data`，DB `paike_v2.db`）、
-`PAIKE_CORS_ORIGINS`、LLM 配置与 OpenCode 凭据发现。显式环境变量 `PAIKE_LLM_*`
-（兼容 `DEEPSEEK_*` / `OPENAI_*`）优先；否则读取 `~/.local/share/opencode/auth.json`
-（Zen 优先，其次 Go）。Responses API 默认 `LLM_REASONING_EFFORT=xhigh` 且超时 240s
-（显式 `LLM_TIMEOUT_SECONDS` 优先），其他模型默认 60s。Key 不出后端，`/healthz` 不返回 Key。
+`allow_partial` 只放宽课时缺口，不降低硬 `sequence` 连堂要求的块数；凑不出硬连堂时即使允许 partial 也返回 `INFEASIBLE`。默认时间上限 30 秒、8 个 worker、`seed=42`、`perturbation_weight=50`；运行请求可以覆盖 `seed` 和 `perturbation_weight`。
 
-## 9. 目录与演进
+冲突诊断 `diagnose_conflicts` 只检查可行性，用规则启用与否作为假设字面量，通过 `SufficientAssumptionsForInfeasibility` 取得冲突规则 ID。
 
-评测：`evals/` 三档（A 20 班压测 / B 18 班真实中学 5 轮微调 / C 口误模糊与防偏对抗）；
-`server/tests/v2/test_inverse_pyramid.py` 锁定倒三角四层防退化行为。
-后续可扩展：Tier-2 沙箱规则执行器、教室维度、异步任务化；均在现有 domain 端口内演进。
+热启动对比由 `compute_diff` 生成 `ScheduleDiff`：`moved_count` 是每个事件移出与移入格数较大值之和，`moved_ratio` 以基准课表格数为分母（有基准时用基准，否则用新课表）。`moved_ratio > 0.10` 或 `moved_count > 20` 时触发 `churn_warning`；阈值定义在 `domain/models.py` 的 `DEFAULT_CHURN_RATIO_THRESHOLD` 和 `DEFAULT_CHURN_COUNT_THRESHOLD`。
+
+### 独立校验
+
+`ScheduleVerifier` 不导入 `app.solver` 和 ortools，只接收 domain 对象与 placements/unplaced 原始结果，独立检查时段边界、引用完整性、教师和班级冲突、配额守恒、5 类规则硬约束，并重算软罚分。`VerifyReport.passed` 等价于没有 hard violation。
+
+校验器不读取求解器给出的总罚分做比较；两者软罚分一致由 `server/tests/v2/test_verifier.py` 的 `test_solver_and_verifier_soft_penalty_parity_all_primitives` 对拍。
+
+落库门禁在 `SQLiteCommandService.run_schedule`：先求解，再调用校验器。校验通过后在一个事务内写入 `schedule_runs`、`timetable`、`unplaced` 并切换 current。求解状态 `UNKNOWN`、`MODEL_INVALID`、`INFEASIBLE` 和校验失败都抛错且不写库，错误码见 [API.md](API.md#错误响应)。`PARTIAL` 在硬约束全部通过时允许落库。
+
+## Agent 与人工审批
+
+`AgentRuntime` 驱动 ReAct 循环，默认最多 8 步。模型可用 6 个工具：`query_roster`、`query_rules`、`query_schedule` 只读查询；`dry_run_solve` 在内存快照上应用候选 mutations 并运行求解器、校验器和冲突诊断；`propose_changes` 生成待审批提案并进入 `waiting_approval`；`ask_user` 返回澄清问题并结束本轮。
+
+模型不能直接写库。写操作以 `Mutation` 列表提交，`approve` 时在单个事务中应用；如果提案的 `base_run_id` 已不是当前版本，返回 `STALE_PROPOSAL` 且不写库。应用成功后，提案 `auto_run_schedule=true`（默认）时会自动调用 `run_schedule(base_run_id=提案基准)` 生成新版本，为 `false` 时只落变更；自动重排失败时变更已落库，当前课表保持不变，`ApprovalResult.schedule_error` 和 `summary` 会说明失败，供人工诊断或回滚。`reject` 记录理由但不写库。
+
+会话处于 `waiting_approval` 时再次发送消息不会启动新一轮推理，直接返回同一个待审批提案。护栏和工具约定详见 [LLM.md](LLM.md)。
+
+## 当前边界
+
+服务没有内置 UI，也没有后台任务队列；数据存放在单个 SQLite 文件。冲突诊断返回冲突规则 ID、原因和求解统计，不自动修改规则。Tier-2 自定义规则执行器未实现。
