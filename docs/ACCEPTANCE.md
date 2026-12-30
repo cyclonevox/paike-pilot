@@ -85,6 +85,12 @@
   arch_lint 仓库 0 违规与自检、Prompt/AGENTS 预算）。
 - `test_sandbox_parity.py`：沙箱试算与落库对拍、目标 ID 冲突与严格布尔、
   Pin 越界防护、规则冲突诊断与 API 严格校验。
+- `test_session_migration.py`：旧库 `guardrail_cursor` 回填迁移（旧审批/拒绝边界、
+  伪造用户文本不推进游标、已有列无标记仍回填、中断重试与幂等）。
+- `test_run_immutability.py`：课表版本事件快照（事件改写/删除后查询与导出不变、
+  旧库迁移去 `events` 外键并幂等、快照损坏报 `CORRUPT_EVENTS_SNAPSHOT`、旧行回退实时事件、run 级联清理）。
+- `test_approve_concurrency.py`：审批并发与原子性（双线程真实 SQLite 只应用一次、
+  并发 `run_schedule` 返回 `STALE_PROPOSAL` 不写库、mutation 失败整批回滚并保留待审批）。
 
 ## 4. 真模型联测（可选）
 
