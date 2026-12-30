@@ -59,8 +59,9 @@ scripts/arch_lint.py  # 架构边界 AST Lint + 倒三角预算门禁（含 --se
   删除班级/教师会级联清理悬空事件。
 - `rules`：`id, kind, spec_json, hard, weight, enabled, source(manual|agent|preset), note`。
 - `schedule_runs`：`run_id, base_run_id, status(OPTIMAL|FEASIBLE|PARTIAL), placed, unplaced_count,
-  soft_penalty, diff_json, seed, note, is_current, created_at`（最多保留 20 版）。
-- `timetable` / `unplaced`：按 `run_id` 落已排格与缺排报告，随 run 级联删除。
+  soft_penalty, diff_json, events_snapshot_json, seed, note, is_current, created_at`（最多保留 20 版）。
+  `events_snapshot_json` 保存求解输入事件的快照，读取课表时按快照还原事件元数据，旧数据为 `NULL` 时回退当前 `events`。
+- `timetable` / `unplaced`：按 `run_id` 落已排格与缺排报告，只随 run 级联删除。`event_id` 不再对 `events` 建外键，修改或删除事件不影响历史课表版本。
 - `agent_sessions`：会话状态、消息历史、待审批 `Proposal` 与服务端专控 `guardrail_cursor`
   （仅 `approve`/`reject` 推进，用于截取跨轮护栏上下文）。
 
