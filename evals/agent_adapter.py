@@ -192,8 +192,9 @@ def _restore_base_schedule(db_path: Path | str, cached: dict[str, Any]) -> None:
     with connect_v2(db_path) as conn:
         conn.execute(
             "INSERT OR REPLACE INTO schedule_runs(run_id, base_run_id, status, placed, "
-            "unplaced_count, soft_penalty, diff_json, seed, note, is_current, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "unplaced_count, soft_penalty, diff_json, events_snapshot_json, seed, note, "
+            "is_current, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 run["run_id"],
                 run["base_run_id"],
@@ -202,6 +203,7 @@ def _restore_base_schedule(db_path: Path | str, cached: dict[str, Any]) -> None:
                 run["unplaced_count"],
                 run["soft_penalty"],
                 run["diff_json"],
+                run["events_snapshot_json"],
                 run["seed"],
                 run["note"],
                 run["is_current"],
@@ -249,9 +251,28 @@ def _prepare_fixture(
 class EvalAgentRuntime:
     """`AgentRuntimeLike` 适配器：每个用例独立 SQLite，加载 fixture 并预排基准版。"""
 
-    def __init__(self, runtime: AgentRuntime, db_path: Path | str) -> None:
+    def __init__(
+        self,
+        runtime: AgentRuntime,
+        db_path: Path | str,
+        *,
+        _tempdir: tempfile.TemporaryDirectory[str] | None = None,
+    ) -> None:
         self.runtime = runtime
         self.db_path = db_path
+        self._tempdir = _tempdir
+
+    def close(self) -> None:
+        tempdir = self._tempdir
+        self._tempdir = None
+        if tempdir is not None:
+            tempdir.cleanup()
+
+    def __enter__(self) -> EvalAgentRuntime:
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
 
     def load_fixture(self, fixture: Any) -> str:
         _prepare_fixture(self.runtime.command_port, self.db_path, fixture)  # type: ignore[arg-type]
@@ -263,13 +284,18 @@ class EvalAgentRuntime:
 
 def runtime_factory(transport: LLMTransport | None = None) -> EvalAgentRuntime:
     """`evals.runner` 工厂：离线包装剧本传输层，在线使用生产 LLM transport。"""
-    workdir = Path(tempfile.mkdtemp(prefix="paike_eval_"))
+    tempdir = tempfile.TemporaryDirectory(prefix="paike_eval_")
+    workdir = Path(tempdir.name)
     db_path = workdir / "eval.db"
     effective_transport: LLMTransport | None = (
         _ProposalContentTransport(transport) if transport is not None else None
     )
-    services = build_services(db_path, llm_transport=effective_transport)
-    return EvalAgentRuntime(services.runtime, db_path)
+    try:
+        services = build_services(db_path, llm_transport=effective_transport)
+    except BaseException:
+        tempdir.cleanup()
+        raise
+    return EvalAgentRuntime(services.runtime, db_path, _tempdir=tempdir)
 
 
 __all__ = ["EvalAgentRuntime", "runtime_factory"]

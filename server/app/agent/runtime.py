@@ -3,10 +3,13 @@ from __future__ import annotations
 
 import json
 import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any
 from uuid import uuid4
 
+from ..approval_cas import finalize_proposal_approval
 from ..domain import (
     AgentSessionRecord,
     AgentTurnResponse,
@@ -16,6 +19,7 @@ from ..domain import (
     DryRunReport,
     LLMTransport,
     Proposal,
+    ProposalClaimResult,
     QueryPort,
     RunId,
     SessionId,
@@ -23,7 +27,6 @@ from ..domain import (
     ToolDefinition,
     VerifierPort,
 )
-from ..domain.ports import ProposalClaimResult
 from .guardrails import (
     audit_proposal_warnings,
     forced_dry_run_required,
@@ -89,7 +92,8 @@ class AgentRuntime:
         self.transport = transport
         self.max_steps = max_steps
         self._session_locks_guard = threading.Lock()
-        self._session_locks: dict[SessionId, Any] = {}
+        self._session_locks: dict[SessionId, threading.RLock] = {}
+        self._session_lock_users: dict[SessionId, int] = {}
         self.executor = ToolExecutor(
             command_port, query_port, solver_port, verifier_port
         )
@@ -97,13 +101,36 @@ class AgentRuntime:
 
     # ---- Public API ----
 
-    def _session_lock(self, session_id: SessionId) -> Any:
+    @contextmanager
+    def _session_lock(self, session_id: SessionId) -> Iterator[None]:
         with self._session_locks_guard:
             lock = self._session_locks.get(session_id)
             if lock is None:
                 lock = threading.RLock()
                 self._session_locks[session_id] = lock
-            return lock
+            self._session_lock_users[session_id] = (
+                self._session_lock_users.get(session_id, 0) + 1
+            )
+        try:
+            lock.acquire()
+        except BaseException:
+            with self._session_locks_guard:
+                self._release_session_lock_ref(session_id)
+            raise
+        try:
+            yield
+        finally:
+            lock.release()
+            with self._session_locks_guard:
+                self._release_session_lock_ref(session_id)
+
+    def _release_session_lock_ref(self, session_id: SessionId) -> None:
+        remaining = self._session_lock_users.get(session_id, 0) - 1
+        if remaining <= 0:
+            self._session_lock_users.pop(session_id, None)
+            self._session_locks.pop(session_id, None)
+        else:
+            self._session_lock_users[session_id] = remaining
 
     def handle_message(self, session_id: SessionId, user_message: str) -> AgentTurnResponse:
         with self._session_lock(session_id):
@@ -325,18 +352,9 @@ class AgentRuntime:
     ) -> ApprovalResult:
         try:
             result: ProposalClaimResult = claim(session_id)
-        except DomainError as exc:
-            if exc.code == "STALE_PROPOSAL":
-                raise
-            return ApprovalResult(
-                session_id=session_id,
-                approved=False,
-                applied_count=0,
-                run_id=None,
-                status="waiting_approval",
-                summary=f"应用变更失败，提案仍保留待审批：{exc}",
-            )
         except Exception as exc:
+            if isinstance(exc, DomainError) and exc.code == "STALE_PROPOSAL":
+                raise
             return ApprovalResult(
                 session_id=session_id,
                 approved=False,
@@ -405,13 +423,33 @@ class AgentRuntime:
                 f"审批已完成：已批准并应用 {applied_count} 项变更（未自动重排）。"
             )
         history.append({"role": "assistant", "content": approval_summary})
-        self._persist(
-            session,
-            status="idle",
-            pending_proposal=None,
-            messages=history,
-            guardrail_cursor=len(history),
-        )
+        db_path = getattr(self.command_port, "db_path", None)
+        if db_path is not None:
+            finalize_proposal_approval(
+                db_path,
+                session_id,
+                approved_proposal_id=proposal.proposal_id,
+                messages=history,
+                guardrail_cursor=len(history),
+                updated_at=self._now(),
+            )
+        else:
+            current = self.query_port.get_session(session_id)
+            if (
+                current is not None
+                and current.status == "idle"
+                and (
+                    current.pending_proposal is None
+                    or current.pending_proposal.proposal_id == proposal.proposal_id
+                )
+            ):
+                self._persist(
+                    session,
+                    status="idle",
+                    pending_proposal=None,
+                    messages=history,
+                    guardrail_cursor=len(history),
+                )
         return ApprovalResult(
             session_id=session_id,
             approved=True,

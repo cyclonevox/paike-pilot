@@ -1144,6 +1144,28 @@ def _solve_pass(
     )
 
 
+def _populate_infeasible_conflicts(
+    result: SolveResult,
+    events: list[Event],
+    rules: list[Rule],
+    settings: Settings,
+    *,
+    time_limit_sec: float,
+) -> SolveResult:
+    """Attach the same conflict core IDs surfaced by dry-run and /schedule/diagnose."""
+    if result.status != "INFEASIBLE" or result.conflict_rule_ids:
+        return result
+    conflict_ids, _ = diagnose_conflicts(
+        events,
+        rules,
+        settings,
+        time_limit_sec=min(15.0, max(1.0, time_limit_sec)),
+    )
+    if not conflict_ids:
+        return result
+    return result.model_copy(update={"conflict_rule_ids": conflict_ids})
+
+
 def solve(
     events: list[Event],
     rules: list[Rule],
@@ -1189,7 +1211,13 @@ def solve(
         custom_rules=custom_rules,
     )
     if strict_res.status != "INFEASIBLE" or not allow_partial:
-        return strict_res
+        return _populate_infeasible_conflicts(
+            strict_res,
+            events,
+            active_rules,
+            settings,
+            time_limit_sec=time_limit_sec,
+        )
 
     rem_budget = max(2.0, time_limit_sec - (time.perf_counter() - t_total))
     min_miss_res = _solve_pass(
@@ -1205,7 +1233,13 @@ def solve(
         custom_rules=custom_rules,
     )
     if min_miss_res.status not in ("OPTIMAL", "FEASIBLE", "PARTIAL"):
-        return min_miss_res
+        return _populate_infeasible_conflicts(
+            min_miss_res,
+            events,
+            active_rules,
+            settings,
+            time_limit_sec=time_limit_sec,
+        )
 
     min_unplaced = sum(u.missing for u in min_miss_res.unplaced)
     rem_budget2 = max(2.0, time_limit_sec - (time.perf_counter() - t_total))
@@ -1229,7 +1263,13 @@ def solve(
     if final_res.status == "MODEL_INVALID":
         return final_res
     if final_res.status in ("INFEASIBLE", "UNKNOWN"):
-        return min_miss_res
+        return _populate_infeasible_conflicts(
+            min_miss_res,
+            events,
+            active_rules,
+            settings,
+            time_limit_sec=time_limit_sec,
+        )
 
     total_wall = time.perf_counter() - t_total
     merged_stats = SolveStats(
