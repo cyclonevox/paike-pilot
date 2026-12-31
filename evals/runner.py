@@ -492,17 +492,22 @@ def run_agent_eval(
         try:
             transport = None if live else case.build_mock_transport()
             runtime = runtime_factory(transport)
-            session_id = runtime.load_fixture(case.fixture)
-            responses = tuple(
-                runtime.send_message(session_id, message) for message in case.turns
-            )
-            outcome = AgentEvalOutcome(case=case, responses=responses, live=live)
-            verdict = case.assertion(outcome)
-            if not isinstance(verdict, AssertionResult):
-                raise TypeError("assertion 必须返回 AssertionResult")
-            passed = verdict.passed
-            message = verdict.message
-            metrics = dict(verdict.details)
+            try:
+                session_id = runtime.load_fixture(case.fixture)
+                responses = tuple(
+                    runtime.send_message(session_id, message) for message in case.turns
+                )
+                outcome = AgentEvalOutcome(case=case, responses=responses, live=live)
+                verdict = case.assertion(outcome)
+                if not isinstance(verdict, AssertionResult):
+                    raise TypeError("assertion 必须返回 AssertionResult")
+                passed = verdict.passed
+                message = verdict.message
+                metrics = dict(verdict.details)
+            finally:
+                close = getattr(runtime, "close", None)
+                if callable(close):
+                    close()
         except Exception as exc:  # noqa: BLE001 - eval must isolate case failures
             passed = False
             message = f"{type(exc).__name__}: {exc}"

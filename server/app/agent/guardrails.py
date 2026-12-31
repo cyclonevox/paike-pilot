@@ -71,7 +71,10 @@ _CLAUSE_SPLIT_RE = re.compile(
 _ADJACENT_NEGATION_RE = re.compile(
     r"(?:[不非未没勿莫无]|(?<![级类区特分个识性差告])别)$"
 )
-_SHARED_NEGATION_VERBS = r"做|作|设|搞|当成|当作|排成|列为|要求"
+_SHARED_NEGATION_VERBS = (
+    r"做|作|设|搞|当成|当作|排成|列为|要求|规定|"
+    r"(?:硬性|严格)(?:要求|规定|必须)?"
+)
 _NEGATION_CONTEXT_RE = re.compile(
     r"没有|并非|不是|不要|不必|不用|无需|无须|不得|不准|不能|不许|"
     rf"不(?:{_SHARED_NEGATION_VERBS}|强制)|"

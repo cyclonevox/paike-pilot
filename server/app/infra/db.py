@@ -20,6 +20,9 @@ from ..domain.models import Settings
 
 DEFAULT_V2_DB_PATH = config.DB_PATH
 MAX_SCHEDULE_RUNS = 20
+WAL_RETRY_TIMEOUT_SEC = 5.0
+WAL_RETRY_INTERVAL_SEC = 0.05
+WAL_PRAGMA_BUSY_TIMEOUT_MS = 500
 
 V2_SCHEMA = """
 CREATE TABLE IF NOT EXISTS settings (
@@ -294,18 +297,23 @@ def _open_connection(db_path: Path | str | None = None) -> sqlite3.Connection:
         target.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(target), check_same_thread=False)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA busy_timeout = 30000")
     conn.execute("PRAGMA foreign_keys = ON")
     if str(target) != ":memory:":
-        for attempt in range(100):
+        conn.execute(f"PRAGMA busy_timeout = {WAL_PRAGMA_BUSY_TIMEOUT_MS}")
+        deadline = time.monotonic() + WAL_RETRY_TIMEOUT_SEC
+        while True:
             try:
                 conn.execute("PRAGMA journal_mode = WAL")
                 break
             except sqlite3.OperationalError as exc:
-                if "locked" not in str(exc) or attempt == 99:
+                if (
+                    "locked" not in str(exc).lower()
+                    or time.monotonic() >= deadline
+                ):
                     conn.close()
                     raise
-                time.sleep(0.05)
+                time.sleep(WAL_RETRY_INTERVAL_SEC)
+    conn.execute("PRAGMA busy_timeout = 30000")
     return conn
 
 
@@ -365,6 +373,7 @@ def init_v2_db(db_path: Path | str | None = None) -> None:
         if snapshot_applied is None or needs_rebuild:
             conn.commit()
             foreign_keys_disabled = False
+            migration_failed = False
             try:
                 conn.execute("PRAGMA foreign_keys = OFF")
                 foreign_keys_disabled = True
@@ -392,13 +401,15 @@ def init_v2_db(db_path: Path | str | None = None) -> None:
                         (RUN_SNAPSHOT_MIGRATION,),
                     )
                     conn.commit()
-            except Exception:
+            except BaseException:
+                migration_failed = True
                 conn.rollback()
                 raise
             finally:
                 if foreign_keys_disabled:
                     conn.execute("PRAGMA foreign_keys = ON")
-                    _assert_foreign_keys_clean(conn)
+                    if not migration_failed:
+                        _assert_foreign_keys_clean(conn)
         defaults = Settings().model_dump()
         for k, v in defaults.items():
             conn.execute(
