@@ -387,17 +387,6 @@ class CommandPort(Protocol):
     def claim_and_apply_proposal(self, session_id: SessionId) -> ProposalClaimResult:
         ...
 
-    def finalize_proposal_approval(
-        self,
-        session_id: SessionId,
-        *,
-        approved_proposal_id: str,
-        messages: list[dict[str, Any]],
-        guardrail_cursor: int,
-        updated_at: str,
-    ) -> bool:
-        ...
-
     def run_schedule(
         self,
         *,

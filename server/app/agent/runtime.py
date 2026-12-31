@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from typing import Any
 from uuid import uuid4
 
+from ..approval_cas import finalize_proposal_approval
 from ..domain import (
     AgentSessionRecord,
     AgentTurnResponse,
@@ -422,9 +423,10 @@ class AgentRuntime:
                 f"审批已完成：已批准并应用 {applied_count} 项变更（未自动重排）。"
             )
         history.append({"role": "assistant", "content": approval_summary})
-        finalize = getattr(self.command_port, "finalize_proposal_approval", None)
-        if callable(finalize):
-            finalize(
+        db_path = getattr(self.command_port, "db_path", None)
+        if db_path is not None:
+            finalize_proposal_approval(
+                db_path,
                 session_id,
                 approved_proposal_id=proposal.proposal_id,
                 messages=history,
