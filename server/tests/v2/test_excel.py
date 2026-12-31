@@ -21,6 +21,7 @@ from app.domain import (
     UnplacedItem,
     VerifyReport,
 )
+from app.infra import connect_v2
 from app.io import (
     MAX_MASTER_WORKBOOK_BYTES,
     export_master_workbook,
@@ -293,6 +294,40 @@ def test_import_master_rejects_oversized_workbook(env):
     assert snapshot(env.q) == original
 
 
+def test_import_replace_existing_rolls_back_reset_on_apply_failure(env, tmp_path):
+    seed_master(env.cmd)
+    original = snapshot(env.q)
+    db2 = tmp_path / "replacement.db"
+    cmd2 = SQLiteCommandService(db2)
+    cmd2.update_settings(Settings(days_per_week=4, periods_per_day=5, morning_periods=2))
+    cmd2.upsert_teacher(Teacher(id="t_new", name="新老师"))
+    cmd2.upsert_class(ClassGroup(id="cl_x", name="三年级1班", grade="三年级"))
+    cmd2.upsert_course(Course(id="co_x", name="语文", grade="三年级"))
+    cmd2.upsert_resource_pool(ResourcePool(id="room", name="教室", capacity=1))
+    cmd2.upsert_event(
+        Event(
+            id="ev_new",
+            course_id="co_x",
+            class_ids=("cl_x",),
+            teacher_ids=("t_new",),
+            weekly_count=3,
+        )
+    )
+    data = export_master_workbook(SQLiteQueryService(db2))
+
+    with connect_v2(env.db_path) as conn:
+        conn.execute(
+            "CREATE TRIGGER fail_event_insert BEFORE INSERT ON events "
+            "BEGIN SELECT RAISE(ABORT, 'injected import failure'); END"
+        )
+    with pytest.raises(DomainError) as exc:
+        import_master_workbook(data, env.cmd, replace_existing=True)
+
+    assert exc.value.code == "CONSTRAINT_VIOLATION"
+    assert "injected import failure" in exc.value.detail
+    assert snapshot(env.q) == original
+
+
 def test_timetable_export_structure_combined_marker_and_run_selection(env):
     seed_master(env.cmd)
     events = {e.id: e for e in env.q.list_events()}
@@ -379,6 +414,60 @@ def test_timetable_export_structure_combined_marker_and_run_selection(env):
     with pytest.raises(DomainError) as exc:
         export_timetable_workbook(env.q, run_id="run_missing")
     assert exc.value.code == "RUN_NOT_FOUND"
+
+
+def test_historical_timetable_export_retains_snapshot_master_info(env):
+    seed_master(env.cmd)
+    events = {e.id: e for e in env.q.list_events()}
+    math, pe = events["ev_math"], events["ev_pe"]
+
+    def place(ev, day, period):
+        return Placement(
+            event_id=ev.id,
+            course_id=ev.course_id,
+            course_name=ev.course_name,
+            course_short=ev.course_short,
+            grade=ev.grade,
+            class_ids=ev.class_ids,
+            teacher_ids=ev.teacher_ids,
+            day=day,
+            period=period,
+        )
+
+    env.solver.result = SolveResult(
+        status="PARTIAL",
+        placements=[place(pe, 1, 1)],
+        unplaced=[UnplacedItem(event_id=math.id, missing=1, reason="时段不足")],
+        stats=SolveStats(status="PARTIAL", wall_time_sec=0.1),
+    )
+    record, _ = env.cmd.run_schedule(note="历史导出快照")
+
+    env.cmd.delete_event("ev_math")
+    env.cmd.delete_class("cl_7_2")
+    env.cmd.delete_teacher("t_wang")
+    env.cmd.upsert_class(ClassGroup(id="cl_7_1", name="改名后的班级", grade="七年级"))
+
+    wb = load_workbook(io.BytesIO(export_timetable_workbook(env.q, run_id=record.run_id)))
+    assert "班级·七年级1班" in wb.sheetnames
+    assert "班级·七年级2班" in wb.sheetnames
+    assert "班级·改名后的班级" not in wb.sheetnames
+    assert "教师·王芳" in wb.sheetnames
+    assert "教师·赵敏" in wb.sheetnames
+    assert "教师·高峰" in wb.sheetnames
+
+    summary_rows = list(wb["总表"].iter_rows(min_row=3, values_only=True))
+    pe_row = next(r for r in summary_rows if r[3] == "七年级·体育")
+    assert pe_row[2] == "七年级1班、七年级2班"
+    assert pe_row[4] == "赵敏、高峰"
+
+    class_sheet = wb["班级·七年级1班"]
+    assert "体育" in class_sheet["B3"].value
+    assert "赵敏、高峰" in class_sheet["B3"].value
+
+    unplaced_rows = list(wb["未排课表"].iter_rows(min_row=2, values_only=True))
+    assert unplaced_rows == [
+        ("ev_math", "七年级·数学", "七年级1班", "王芳", 1, "时段不足"),
+    ]
 
 
 def test_timetable_export_without_schedule_raises(env):

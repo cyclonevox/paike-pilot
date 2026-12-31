@@ -333,8 +333,6 @@ def import_master_workbook(
             for rid in ids:
                 if rid not in known_sets[group]:
                     raise _fk_error(SHEET_EVENTS, rn, field, label, rid)
-    if replace_existing:
-        command.reset_all(confirm=True)
     mutations: list[Mutation] = []
     if settings is not None:
         mutations.append(
@@ -350,7 +348,9 @@ def import_master_workbook(
             Mutation(op=op, payload=obj.model_dump(mode="json"), summary=f"导入 {key} {obj.id}")
             for _, obj in entities[key]
         )
-    if mutations:
+    if replace_existing:
+        command.apply_mutations(mutations, replace_existing=True)
+    elif mutations:
         command.apply_mutations(mutations)
     return {
         "settings": int(settings is not None), "teachers": len(entities["teachers"]),
@@ -409,16 +409,18 @@ def _grid_sheet(wb, title, heading, settings, entries, used) -> None:
 
 
 def export_timetable_workbook(query: QueryPort, *, run_id: RunId | None = None) -> bytes:
-    record, placements, unplaced = query.get_schedule(run_id=run_id)
-    if record is None:
+    snapshot = query.get_schedule_snapshot(run_id=run_id)
+    if snapshot is None:
         if run_id is not None:
             raise DomainError("RUN_NOT_FOUND", f"课表版本不存在：{run_id}", {"run_id": run_id})
         raise DomainError("NO_SCHEDULE", "当前没有可导出的课表")
+    record = snapshot.record
+    placements = snapshot.placements
+    unplaced = snapshot.unplaced
     settings = query.get_settings()
-    classes, teachers = query.list_classes(), query.list_teachers()
-    events_by_id = {e.id: e for e in query.list_events()}
-    class_names = {c.id: c.name for c in classes}
-    teacher_names = {t.id: t.name for t in teachers}
+    events_by_id = {e.id: e for e in snapshot.events}
+    class_names = snapshot.class_names
+    teacher_names = snapshot.teacher_names
     ordered = sorted(
         placements,
         key=lambda p: (
@@ -449,28 +451,28 @@ def export_timetable_workbook(query: QueryPort, *, run_id: RunId | None = None) 
     ws.freeze_panes = "A3"
 
     used_titles = {SHEET_SUMMARY}
-    for cls in classes:
+    for cls_id, cls_name in class_names.items():
         entries = []
         for p in ordered:
-            if cls.id in p.class_ids:
+            if cls_id in p.class_ids:
                 text = f"{_course_short(p)}\n{_names(p.teacher_ids, teacher_names)}"
                 if len(p.class_ids) > 1:
                     text += f"\n合班：{_names(p.class_ids, class_names)}"
                 entries.append((p.day, p.period, text))
         _grid_sheet(
-            wb, f"班级·{cls.name}", f"{cls.name} 课表（版本 {record.run_id}）",
+            wb, f"班级·{cls_name}", f"{cls_name} 课表（版本 {record.run_id}）",
             settings, entries, used_titles,
         )
-    for teacher in teachers:
+    for teacher_id, teacher_name in teacher_names.items():
         entries = []
         for p in ordered:
-            if teacher.id in p.teacher_ids:
+            if teacher_id in p.teacher_ids:
                 text = f"{_course_short(p)}\n{_names(p.class_ids, class_names)}"
                 if len(p.class_ids) > 1:
                     text += "\n[合班]"
                 entries.append((p.day, p.period, text))
         _grid_sheet(
-            wb, f"教师·{teacher.name}", f"{teacher.name} 课表（版本 {record.run_id}）",
+            wb, f"教师·{teacher_name}", f"{teacher_name} 课表（版本 {record.run_id}）",
             settings, entries, used_titles,
         )
 
@@ -480,10 +482,16 @@ def export_timetable_workbook(query: QueryPort, *, run_id: RunId | None = None) 
         cell.font, cell.fill = HEADER_FONT, HEADER_FILL
     for item in unplaced:
         ev = events_by_id.get(item.event_id)
+        if ev is None:
+            raise DomainError(
+                "CORRUPT_EVENTS_SNAPSHOT",
+                f"课表版本 {record.run_id} 的事件快照缺少事件：{item.event_id}",
+                {"run_id": record.run_id},
+            )
         ws.append([
-            item.event_id, ev.course_name if ev else "",
-            _names(ev.class_ids, class_names) if ev else "",
-            _names(ev.teacher_ids, teacher_names) if ev else "",
+            item.event_id, ev.course_name,
+            _names(ev.class_ids, class_names),
+            _names(ev.teacher_ids, teacher_names),
             item.missing, item.reason,
         ])
     if not unplaced:

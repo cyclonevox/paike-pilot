@@ -63,7 +63,7 @@ L0 常识包由 `build_default_school_presets()` 生成，默认设置下包含 
 
 数据库是单个 SQLite 文件，表结构和约束见 [API.md](API.md#sqlite-数据模型)。几项设计决策：
 
-- `schedule_runs.events_snapshot_json` 保存求解输入事件快照，历史版本按快照还原事件元数据；旧行快照为 NULL 时回退读取当前事件表。
+- `schedule_runs.events_snapshot_json` 保存求解输入事件快照及班级/教师显示名，历史版本查询与 Excel 导出按快照还原事件元数据、未排课表和班级/教师页签，不受后续主数据删除或改名影响；旧行快照为 NULL 时回退读取当前事件表。快照缺少被该版本 `timetable`/`unplaced` 引用的事件时报 `CORRUPT_EVENTS_SNAPSHOT`，不静默丢行。
 - `timetable` 和 `unplaced` 按 `run_id` 级联删除，`timetable.event_id` 不设外键，后续修改或删除事件不会影响历史课表版本。
 - `schedule_runs` 用 `is_current` 标记当前版本，最多保留 20 条记录。
 - `agent_sessions.guardrail_cursor` 只由服务端在 `approve` 或 `reject` 后推进，用于确定跨轮护栏需要检查的用户消息范围。
