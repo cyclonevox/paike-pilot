@@ -134,9 +134,23 @@ def test_run_snapshot_isolated_from_event_upsert_in_query_and_export(env):
             (record.run_id,),
         )
     assert row is not None
-    assert json.loads(row["events_snapshot_json"]) == [
-        e.model_dump(mode="json") for e in env.solver.calls[-1]["events"]
-    ]
+    snapshot_payload = json.loads(row["events_snapshot_json"])
+    assert [
+        {
+            key: value
+            for key, value in item.items()
+            if key not in ("class_names", "teacher_names")
+        }
+        for item in snapshot_payload
+    ] == [e.model_dump(mode="json") for e in env.solver.calls[-1]["events"]]
+    assert {item["id"]: item["class_names"] for item in snapshot_payload} == {
+        "ev_math": {"cl_7_1": "七年级1班"},
+        "ev_pe": {"cl_7_2": "七年级2班"},
+    }
+    assert {item["id"]: item["teacher_names"] for item in snapshot_payload} == {
+        "ev_math": {"t_zhao": "赵敏"},
+        "ev_pe": {"t_gao": "高峰"},
+    }
 
     env.cmd.upsert_teacher(Teacher(id="t_new", name="新教师"))
     env.cmd.upsert_class(ClassGroup(id="cl_new", name="七年级3班", grade="七年级"))
@@ -215,6 +229,64 @@ def test_run_snapshot_corrupt_json_raises_domain_error(env, corrupt: str):
         conn.execute(
             "UPDATE schedule_runs SET events_snapshot_json = ? WHERE run_id = ?",
             (corrupt, record.run_id),
+        )
+
+    with pytest.raises(DomainError) as exc_info:
+        env.q.get_schedule(run_id=record.run_id)
+    assert exc_info.value.code == "CORRUPT_EVENTS_SNAPSHOT"
+    assert exc_info.value.details == {"run_id": record.run_id}
+
+
+@pytest.mark.parametrize("scenario", ["empty", "missing_placed", "missing_unplaced"])
+def test_run_snapshot_missing_referenced_events_raises_domain_error(env, scenario: str):
+    env.solver.result = _result(
+        [_placement(env.math, 1, 1)],
+        [UnplacedItem(event_id="ev_pe", missing=1, reason="时段不足")],
+    )
+    record, _ = env.cmd.run_schedule()
+    with connect_v2(env.db_path) as conn:
+        row = fetch_one(
+            conn,
+            "SELECT events_snapshot_json FROM schedule_runs WHERE run_id = ?",
+            (record.run_id,),
+        )
+        assert row is not None
+        payload = json.loads(row["events_snapshot_json"])
+        if scenario == "empty":
+            updated = "[]"
+        elif scenario == "missing_placed":
+            updated = json.dumps(
+                [item for item in payload if item["id"] != "ev_math"],
+                ensure_ascii=False,
+            )
+        else:
+            updated = json.dumps(
+                [item for item in payload if item["id"] != "ev_pe"],
+                ensure_ascii=False,
+            )
+        conn.execute(
+            "UPDATE schedule_runs SET events_snapshot_json = ? WHERE run_id = ?",
+            (updated, record.run_id),
+        )
+
+    with pytest.raises(DomainError) as exc_info:
+        env.q.get_schedule(run_id=record.run_id)
+    assert exc_info.value.code == "CORRUPT_EVENTS_SNAPSHOT"
+    assert exc_info.value.details == {"run_id": record.run_id}
+
+    with pytest.raises(DomainError) as export_exc:
+        export_timetable_workbook(env.q, run_id=record.run_id)
+    assert export_exc.value.code == "CORRUPT_EVENTS_SNAPSHOT"
+
+
+def test_run_empty_snapshot_with_nonzero_record_counts_raises_domain_error(env):
+    env.solver.result = _result([_placement(env.math, 1, 1)])
+    record, _ = env.cmd.run_schedule()
+    with connect_v2(env.db_path) as conn:
+        conn.execute("DELETE FROM timetable WHERE run_id = ?", (record.run_id,))
+        conn.execute(
+            "UPDATE schedule_runs SET events_snapshot_json = '[]' WHERE run_id = ?",
+            (record.run_id,),
         )
 
     with pytest.raises(DomainError) as exc_info:

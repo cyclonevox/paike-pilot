@@ -62,6 +62,17 @@ class ScheduleRunRecord(_FrozenDTO):
     created_at: str = ""
 
 
+class ScheduleSnapshot(_FrozenDTO):
+    """Immutable run view rebuilt from `events_snapshot_json` for queries/exports."""
+
+    record: ScheduleRunRecord
+    placements: list[Placement] = Field(default_factory=list)
+    unplaced: list[UnplacedItem] = Field(default_factory=list)
+    events: list[Event] = Field(default_factory=list)
+    class_names: dict[ClassId, str] = Field(default_factory=dict)
+    teacher_names: dict[TeacherId, str] = Field(default_factory=dict)
+
+
 # ---- Agent & HITL Approval DTOs ----
 
 
@@ -329,6 +340,13 @@ class QueryPort(Protocol):
     ) -> tuple[ScheduleRunRecord | None, list[Placement], list[UnplacedItem]]:
         ...
 
+    def get_schedule_snapshot(
+        self,
+        *,
+        run_id: RunId | None = None,
+    ) -> ScheduleSnapshot | None:
+        ...
+
     def get_session(self, session_id: SessionId) -> AgentSessionRecord | None:
         ...
 
@@ -381,7 +399,9 @@ class CommandPort(Protocol):
     ) -> list[Rule]:
         ...
 
-    def apply_mutations(self, mutations: list[Mutation]) -> int:
+    def apply_mutations(
+        self, mutations: list[Mutation], *, replace_existing: bool = False
+    ) -> int:
         ...
 
     def claim_and_apply_proposal(self, session_id: SessionId) -> ProposalClaimResult:

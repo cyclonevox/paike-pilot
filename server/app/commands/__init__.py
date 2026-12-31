@@ -185,10 +185,14 @@ class SQLiteCommandService:
 
     # ---- atomic mutation batches ----
 
-    def apply_mutations(self, mutations: list[Mutation]) -> int:
-        if not mutations:
+    def apply_mutations(
+        self, mutations: list[Mutation], *, replace_existing: bool = False,
+    ) -> int:
+        if not mutations and not replace_existing:
             return 0
         with connect_v2(self.db_path, immediate=True) as conn:
+            if replace_existing:
+                roster.reset_all(conn, confirm=True)
             for mutation in mutations:
                 self._apply_one(conn, mutation)
         return len(mutations)

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -22,9 +23,17 @@ from ..domain.models import (
     TeacherId,
     UnplacedItem,
 )
-from ..domain.ports import AgentSessionRecord, Proposal, ScheduleRunRecord
+from ..domain.ports import (
+    AgentSessionRecord,
+    Proposal,
+    ScheduleRunRecord,
+    ScheduleSnapshot,
+)
 from ..domain.rules import Rule, RuleSource, parse_rule
 from ..infra import connect_v2, fetch_all, fetch_one, get_settings, init_v2_db
+
+SNAPSHOT_CLASS_NAMES_KEY = "class_names"
+SNAPSHOT_TEACHER_NAMES_KEY = "teacher_names"
 
 
 def run_record_from_row(row: dict[str, Any]) -> ScheduleRunRecord:
@@ -101,18 +110,106 @@ def _load_events(conn) -> list[Event]:
     return events
 
 
-def _events_from_snapshot(raw: str, run_id: str) -> dict[EventId, Event]:
+def encode_events_snapshot(
+    events: Iterable[Event],
+    *,
+    class_names: Mapping[ClassId, str],
+    teacher_names: Mapping[TeacherId, str],
+) -> str:
+    payload: list[dict[str, Any]] = []
+    for event in events:
+        item = event.model_dump(mode="json")
+        item[SNAPSHOT_CLASS_NAMES_KEY] = {
+            str(cid): class_names.get(cid, str(cid)) for cid in event.class_ids
+        }
+        item[SNAPSHOT_TEACHER_NAMES_KEY] = {
+            str(tid): teacher_names.get(tid, str(tid)) for tid in event.teacher_ids
+        }
+        payload.append(item)
+    return json.dumps(payload, ensure_ascii=False)
+
+
+def _snapshot_names(
+    raw: Any, key: str,
+) -> dict[str, str]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError(f"{key} must be a JSON object")
+    names: dict[str, str] = {}
+    for entity_id, name in raw.items():
+        if not isinstance(entity_id, str) or not isinstance(name, str):
+            raise ValueError(f"{key} entries must be strings")
+        names[entity_id] = name
+    return names
+
+
+def _events_from_snapshot(
+    raw: str, run_id: str,
+) -> tuple[
+    dict[EventId, Event],
+    dict[ClassId, str],
+    dict[TeacherId, str],
+]:
     try:
         payload = json.loads(raw)
         if not isinstance(payload, list):
             raise ValueError("events snapshot must be a JSON list")
-        return {ev.id: ev for ev in (Event.model_validate(item) for item in payload)}
+        events: dict[EventId, Event] = {}
+        class_names: dict[ClassId, str] = {}
+        teacher_names: dict[TeacherId, str] = {}
+        for item in payload:
+            if isinstance(item, dict):
+                data = dict(item)
+                raw_class_names: Any = data.pop(SNAPSHOT_CLASS_NAMES_KEY, None)
+                raw_teacher_names: Any = data.pop(SNAPSHOT_TEACHER_NAMES_KEY, None)
+            else:
+                data = item
+                raw_class_names = raw_teacher_names = None
+            event = Event.model_validate(data)
+            events[event.id] = event
+            for cid, name in _snapshot_names(
+                raw_class_names, SNAPSHOT_CLASS_NAMES_KEY
+            ).items():
+                class_names[ClassId(cid)] = name
+            for tid, name in _snapshot_names(
+                raw_teacher_names, SNAPSHOT_TEACHER_NAMES_KEY
+            ).items():
+                teacher_names[TeacherId(tid)] = name
+        return events, class_names, teacher_names
     except (json.JSONDecodeError, TypeError, ValueError) as exc:
         raise DomainError(
             "CORRUPT_EVENTS_SNAPSHOT",
             f"课表版本 {run_id} 的事件快照损坏：{exc}",
             {"run_id": run_id},
         ) from exc
+
+
+def _ensure_snapshot_covers(
+    events: Mapping[EventId, Event],
+    tt_rows: list[dict[str, Any]],
+    up_rows: list[dict[str, Any]],
+    record: ScheduleRunRecord,
+    run_id: str,
+) -> None:
+    missing = sorted({
+        str(row["event_id"])
+        for row in (*tt_rows, *up_rows)
+        if row["event_id"] not in events
+    })
+    if missing:
+        raise DomainError(
+            "CORRUPT_EVENTS_SNAPSHOT",
+            f"课表版本 {run_id} 的事件快照缺少被引用的事件：{', '.join(missing)}",
+            {"run_id": run_id},
+        )
+    if not events and (record.placed > 0 or record.unplaced_count > 0):
+        raise DomainError(
+            "CORRUPT_EVENTS_SNAPSHOT",
+            f"课表版本 {run_id} 的事件快照为空，但版本记录已排 {record.placed} 节、"
+            f"未排 {record.unplaced_count} 节",
+            {"run_id": run_id},
+        )
 
 
 class SQLiteQueryService:
@@ -239,14 +336,11 @@ class SQLiteQueryService:
             rows = fetch_all(conn, "SELECT * FROM schedule_runs ORDER BY rowid DESC")
         return [run_record_from_row(r) for r in rows]
 
-    def get_schedule(
+    def get_schedule_snapshot(
         self,
         *,
         run_id: RunId | None = None,
-        class_id: ClassId | None = None,
-        teacher_id: TeacherId | None = None,
-        pool_id: str | None = None,
-    ) -> tuple[ScheduleRunRecord | None, list[Placement], list[UnplacedItem]]:
+    ) -> ScheduleSnapshot | None:
         with connect_v2(self.db_path) as conn:
             if run_id is not None:
                 run_row = fetch_one(
@@ -258,7 +352,7 @@ class SQLiteQueryService:
                     "SELECT * FROM schedule_runs WHERE is_current = 1 ORDER BY rowid DESC LIMIT 1",
                 )
             if run_row is None:
-                return None, [], []
+                return None
             rid = run_row["run_id"]
             tt_rows = fetch_all(
                 conn,
@@ -273,9 +367,92 @@ class SQLiteQueryService:
             )
             raw_snapshot = run_row.get("events_snapshot_json")
             if raw_snapshot is not None:
-                events = _events_from_snapshot(raw_snapshot, rid)
+                events, class_names, teacher_names = _events_from_snapshot(
+                    raw_snapshot, rid
+                )
             else:
                 events = {e.id: e for e in _load_events(conn)}
+                class_names = {}
+                teacher_names = {}
+            record = run_record_from_row(run_row)
+            _ensure_snapshot_covers(events, tt_rows, up_rows, record, rid)
+            snapshot_events = sorted(events.values(), key=lambda e: e.id)
+            class_ids = sorted({
+                cid for event in snapshot_events for cid in event.class_ids
+            })
+            teacher_ids = sorted({
+                tid for event in snapshot_events for tid in event.teacher_ids
+            })
+            missing_class_ids = [cid for cid in class_ids if cid not in class_names]
+            if missing_class_ids:
+                live_classes = {
+                    r["id"]: r["name"] for r in fetch_all(conn, "SELECT id, name FROM classes")
+                }
+                for cid in missing_class_ids:
+                    class_names[cid] = live_classes.get(cid, str(cid))
+            missing_teacher_ids = [tid for tid in teacher_ids if tid not in teacher_names]
+            if missing_teacher_ids:
+                live_teachers = {
+                    r["id"]: r["name"] for r in fetch_all(conn, "SELECT id, name FROM teachers")
+                }
+                for tid in missing_teacher_ids:
+                    teacher_names[tid] = live_teachers.get(tid, str(tid))
+            resolved_class_names: dict[ClassId, str] = {
+                cid: class_names.get(cid, str(cid)) for cid in class_ids
+            }
+            resolved_teacher_names: dict[TeacherId, str] = {
+                tid: teacher_names.get(tid, str(tid)) for tid in teacher_ids
+            }
+
+            placements = []
+            for r in tt_rows:
+                ev = events[r["event_id"]]
+                placements.append(
+                    Placement(
+                        event_id=ev.id,
+                        course_id=ev.course_id,
+                        course_name=ev.course_name,
+                        course_short=ev.course_short,
+                        grade=ev.grade,
+                        class_ids=ev.class_ids,
+                        teacher_ids=ev.teacher_ids,
+                        day=r["day"],
+                        period=r["period"],
+                        meeting_index=r["meeting_index"],
+                        duration=r["duration"],
+                    )
+                )
+            unplaced = [
+                UnplacedItem(
+                    event_id=events[r["event_id"]].id,
+                    missing=r["missing"],
+                    reason=r["reason"] or "",
+                )
+                for r in up_rows
+            ]
+            return ScheduleSnapshot(
+                record=record,
+                placements=placements,
+                unplaced=unplaced,
+                events=snapshot_events,
+                class_names=resolved_class_names,
+                teacher_names=resolved_teacher_names,
+            )
+
+    def get_schedule(
+        self,
+        *,
+        run_id: RunId | None = None,
+        class_id: ClassId | None = None,
+        teacher_id: TeacherId | None = None,
+        pool_id: str | None = None,
+    ) -> tuple[ScheduleRunRecord | None, list[Placement], list[UnplacedItem]]:
+        snapshot = self.get_schedule_snapshot(run_id=run_id)
+        if snapshot is None:
+            return None, [], []
+        if class_id is None and teacher_id is None and pool_id is None:
+            return snapshot.record, list(snapshot.placements), list(snapshot.unplaced)
+        events_by_id = {ev.id: ev for ev in snapshot.events}
 
         def matches(ev: Event) -> bool:
             if class_id is not None and class_id not in ev.class_ids:
@@ -286,35 +463,17 @@ class SQLiteQueryService:
                 return False
             return True
 
-        placements: list[Placement] = []
-        for r in tt_rows:
-            ev = events.get(r["event_id"])
-            if ev is None or not matches(ev):
-                continue
-            placements.append(
-                Placement(
-                    event_id=ev.id,
-                    course_id=ev.course_id,
-                    course_name=ev.course_name,
-                    course_short=ev.course_short,
-                    grade=ev.grade,
-                    class_ids=ev.class_ids,
-                    teacher_ids=ev.teacher_ids,
-                    day=r["day"],
-                    period=r["period"],
-                    meeting_index=r["meeting_index"],
-                    duration=r["duration"],
-                )
-            )
-        unplaced: list[UnplacedItem] = []
-        for r in up_rows:
-            ev = events.get(r["event_id"])
-            if ev is None or not matches(ev):
-                continue
-            unplaced.append(
-                UnplacedItem(event_id=ev.id, missing=r["missing"], reason=r["reason"] or ""),
-            )
-        return run_record_from_row(run_row), placements, unplaced
+        return (
+            snapshot.record,
+            [
+                p for p in snapshot.placements
+                if matches(events_by_id[p.event_id])
+            ],
+            [
+                u for u in snapshot.unplaced
+                if matches(events_by_id[u.event_id])
+            ],
+        )
 
     def get_session(self, session_id: SessionId) -> AgentSessionRecord | None:
         with connect_v2(self.db_path) as conn:

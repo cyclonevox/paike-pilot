@@ -156,7 +156,7 @@
 
 `GET /schedule/runs` 返回 `{"runs": [...], "current_run_id": ...}`，按插入顺序倒序（最新在前），最多保留 20 条；超出时删除更早的记录。`POST /schedule/revert` 请求体 `{"run_id": "..."}`，把指定历史版本切回 `is_current`，返回 `{"run": ScheduleRunRecord}`；版本不存在返回 `RUN_NOT_FOUND`。
 
-`GET /schedule/current` 接受 `run_id`、`class_id`、`teacher_id`。不传 `run_id` 时返回当前版本，没有当前版本则 `run` 为 `null`；传入不存在的 `run_id` 返回 `RUN_NOT_FOUND` 404。响应 `{"run": ScheduleRunRecord|null, "placements": [...], "unplaced": [...]}`；按 `class_id` 或 `teacher_id` 过滤时，`placements` 和 `unplaced` 都只保留涉及该班级或教师的事件。历史版本的课程名、简称、年级和事件班级/教师来自 `events_snapshot_json`，快照为空时回退到当前主数据。
+`GET /schedule/current` 接受 `run_id`、`class_id`、`teacher_id`。不传 `run_id` 时返回当前版本，没有当前版本则 `run` 为 `null`；传入不存在的 `run_id` 返回 `RUN_NOT_FOUND` 404。响应 `{"run": ScheduleRunRecord|null, "placements": [...], "unplaced": [...]}`；按 `class_id` 或 `teacher_id` 过滤时，`placements` 和 `unplaced` 都只保留涉及该班级或教师的事件。历史版本的课程名、简称、年级、事件班级/教师及其显示名来自 `events_snapshot_json`；旧快照缺失班级/教师显示名时回退当前主数据，已删除实体退化为 ID。`events_snapshot_json` 缺少被该版本 `timetable` 或 `unplaced` 引用的事件时返回 `CORRUPT_EVENTS_SNAPSHOT`，不静默丢行；快照为 `NULL` 的旧行仍回退当前事件表。
 
 `ScheduleRunRecord` 字段：`run_id`、`base_run_id`、`status`（`OPTIMAL`/`FEASIBLE`/`PARTIAL`）、`placed`、`unplaced_count`、`soft_penalty`、`diff`、`seed`、`note`、`is_current`、`created_at`。
 
@@ -220,7 +220,7 @@
 | 端点 | 说明 |
 |---|---|
 | `GET /master.xlsx` | 导出主数据工作簿 |
-| `POST /master.xlsx?replace_existing=false` | 上传 `multipart/form-data` 的 `file` 字段导入主数据；`replace_existing=true` 时先清空再导入 |
+| `POST /master.xlsx?replace_existing=false` | 上传 `multipart/form-data` 的 `file` 字段导入主数据；`replace_existing=true` 时在单个事务内清空并导入，任一失败整单回滚 |
 | `GET /timetable.xlsx?run_id=...` | 导出课表；不传 `run_id` 时使用当前版本，没有当前版本返回 `NO_SCHEDULE` 404，指定版本不存在返回 `RUN_NOT_FOUND` 404 |
 
 上传上限：文件本体 10 MB；multipart 请求总大小上限为 10 MB + 64 KB。超过上限在解析前或读取流时即返回 `FILE_TOO_LARGE` 413。
@@ -240,6 +240,8 @@
 
 `class_ids`、`teacher_ids`、`tags` 用逗号分隔；`resource_demands` 用逗号分隔的 `池ID:数量` 表示。导入时 `Settings` 表可以省略，省略则沿用当前设置；出现未知设置键、重复主数据、引用不存在的外键或字段校验失败都返回 `INVALID_EXCEL` 422。响应为 `{"ok": true, "settings": N, "teachers": N, "classes": N, "courses": N, "resource_pools": N, "events": N}`，数值是本次处理的记录数。
 
+`replace_existing=true` 的清空与写入在同一个事务中完成；写入阶段失败会整体回滚，原有主数据、规则和课表历史保持不变。
+
 ### timetable.xlsx
 
 包含以下工作表：
@@ -248,6 +250,8 @@
 - `班级·<班级名>`：该班级的星期节次网格。
 - `教师·<教师名>`：该教师的星期节次网格。
 - `未排课表`：事件 ID、课程、班级、教师、缺排节数、原因。
+
+导出指定 `run_id` 时，总表、未排课表与班级/教师页签全部按该版本快照还原，不受之后事件、班级或教师删除/改名影响（旧快照缺失名称时按当前主数据或 ID 回退）。
 
 工作表名会替换 Excel 非法字符并截断到 31 个字符，重名时追加序号。
 

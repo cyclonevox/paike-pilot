@@ -1,7 +1,6 @@
 """Scheduling write commands: solve -> verify gate -> single-transaction persist."""
 from __future__ import annotations
 
-import json
 import sqlite3
 import uuid
 from pathlib import Path
@@ -15,7 +14,11 @@ from ..infra import (
     prune_schedule_runs,
     transaction,
 )
-from ..queries.views import SQLiteQueryService, run_record_from_row
+from ..queries.views import (
+    SQLiteQueryService,
+    encode_events_snapshot,
+    run_record_from_row,
+)
 
 
 class ScheduleCommands:
@@ -127,9 +130,10 @@ class ScheduleCommands:
 
         run_id = f"run_{uuid.uuid4().hex[:12]}"
         unplaced_count = sum(u.missing for u in result.unplaced)
-        events_snapshot_json = json.dumps(
-            [e.model_dump(mode="json") for e in events],
-            ensure_ascii=False,
+        events_snapshot_json = encode_events_snapshot(
+            events,
+            class_names={c.id: c.name for c in self.query.list_classes()},
+            teacher_names={t.id: t.name for t in self.query.list_teachers()},
         )
         try:
             with connect_v2(self.db_path, immediate=True) as conn, transaction(conn):
