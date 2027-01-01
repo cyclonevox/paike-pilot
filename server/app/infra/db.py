@@ -100,6 +100,7 @@ CREATE TABLE IF NOT EXISTS schedule_runs (
   soft_penalty INTEGER NOT NULL DEFAULT 0,
   diff_json TEXT,
   events_snapshot_json TEXT,
+  settings_snapshot_json TEXT,
   seed INTEGER NOT NULL DEFAULT 42,
   note TEXT,
   is_current INTEGER NOT NULL DEFAULT 0,
@@ -134,6 +135,7 @@ CREATE TABLE IF NOT EXISTS agent_sessions (
   messages_json TEXT NOT NULL DEFAULT '[]',
   pending_proposal_json TEXT,
   guardrail_cursor INTEGER NOT NULL DEFAULT 0,
+  revision INTEGER NOT NULL DEFAULT 0,
   updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
 );
 
@@ -145,6 +147,7 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 
 GUARDRAIL_CURSOR_BACKFILL_MIGRATION = "guardrail_cursor_backfill_v1"
 RUN_SNAPSHOT_MIGRATION = "v2_immutable_run_snapshots_v1"
+RUN_SETTINGS_SNAPSHOT_MIGRATION = "v2_run_settings_snapshot_v1"
 _LEGACY_REJECT_BOUNDARY_RE = re.compile(r"^【已拒绝提案】\S+（.*）。拒绝理由：")
 _LEGACY_REJECT_ASSISTANT_PREFIX = "已拒绝提案「"
 _LEGACY_APPROVED_PREFIX = "【提案已批准】"
@@ -296,25 +299,28 @@ def _open_connection(db_path: Path | str | None = None) -> sqlite3.Connection:
     if str(target) != ":memory:":
         target.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(target), check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    if str(target) != ":memory:":
-        conn.execute(f"PRAGMA busy_timeout = {WAL_PRAGMA_BUSY_TIMEOUT_MS}")
-        deadline = time.monotonic() + WAL_RETRY_TIMEOUT_SEC
-        while True:
-            try:
-                conn.execute("PRAGMA journal_mode = WAL")
-                break
-            except sqlite3.OperationalError as exc:
-                if (
-                    "locked" not in str(exc).lower()
-                    or time.monotonic() >= deadline
-                ):
-                    conn.close()
-                    raise
-                time.sleep(WAL_RETRY_INTERVAL_SEC)
-    conn.execute("PRAGMA busy_timeout = 30000")
-    return conn
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        if str(target) != ":memory:":
+            conn.execute(f"PRAGMA busy_timeout = {WAL_PRAGMA_BUSY_TIMEOUT_MS}")
+            deadline = time.monotonic() + WAL_RETRY_TIMEOUT_SEC
+            while True:
+                try:
+                    conn.execute("PRAGMA journal_mode = WAL")
+                    break
+                except sqlite3.OperationalError as exc:
+                    if (
+                        "locked" not in str(exc).lower()
+                        or time.monotonic() >= deadline
+                    ):
+                        raise
+                    time.sleep(WAL_RETRY_INTERVAL_SEC)
+        conn.execute("PRAGMA busy_timeout = 30000")
+        return conn
+    except BaseException:
+        conn.close()
+        raise
 
 
 def init_v2_db(db_path: Path | str | None = None) -> None:
@@ -340,6 +346,11 @@ def init_v2_db(db_path: Path | str | None = None) -> None:
                     "ALTER TABLE agent_sessions "
                     "ADD COLUMN guardrail_cursor INTEGER NOT NULL DEFAULT 0"
                 )
+            if "revision" not in session_columns:
+                conn.execute(
+                    "ALTER TABLE agent_sessions "
+                    "ADD COLUMN revision INTEGER NOT NULL DEFAULT 0"
+                )
             run_columns = {
                 row["name"]
                 for row in conn.execute("PRAGMA table_info(schedule_runs)").fetchall()
@@ -347,6 +358,10 @@ def init_v2_db(db_path: Path | str | None = None) -> None:
             if "events_snapshot_json" not in run_columns:
                 conn.execute(
                     "ALTER TABLE schedule_runs ADD COLUMN events_snapshot_json TEXT"
+                )
+            if "settings_snapshot_json" not in run_columns:
+                conn.execute(
+                    "ALTER TABLE schedule_runs ADD COLUMN settings_snapshot_json TEXT"
                 )
             applied = conn.execute(
                 "SELECT 1 FROM schema_migrations WHERE name = ?",
@@ -358,6 +373,20 @@ def init_v2_db(db_path: Path | str | None = None) -> None:
                 conn.execute(
                     "INSERT OR IGNORE INTO schema_migrations(name) VALUES (?)",
                     (GUARDRAIL_CURSOR_BACKFILL_MIGRATION,),
+                )
+            settings_applied = conn.execute(
+                "SELECT 1 FROM schema_migrations WHERE name = ?",
+                (RUN_SETTINGS_SNAPSHOT_MIGRATION,),
+            ).fetchone()
+            if settings_applied is None:
+                conn.execute(
+                    "UPDATE schedule_runs SET settings_snapshot_json = ? "
+                    "WHERE settings_snapshot_json IS NULL",
+                    (get_settings(conn).model_dump_json(),),
+                )
+                conn.execute(
+                    "INSERT OR IGNORE INTO schema_migrations(name) VALUES (?)",
+                    (RUN_SETTINGS_SNAPSHOT_MIGRATION,),
                 )
             conn.commit()
         except Exception:

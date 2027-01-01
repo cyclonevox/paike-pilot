@@ -12,6 +12,17 @@ from ..infra import fetch_all, fetch_one, get_settings
 from ..queries.views import rule_from_row
 
 
+def _ensure_write_lock(conn: sqlite3.Connection) -> None:
+    """Take SQLite's write lock before reading settings for pin-bound checks.
+
+    Serializes rule writes with ``merge_settings``/``update_settings`` so a
+    concurrent settings shrink cannot race between the pin validation read and
+    the rule write (write skew).
+    """
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+
+
 def _coerce_rule(rule: Rule | dict[str, Any] | str) -> Rule:
     if isinstance(rule, (dict, str)):
         return parse_rule(rule)
@@ -19,6 +30,7 @@ def _coerce_rule(rule: Rule | dict[str, Any] | str) -> Rule:
 
 
 def upsert_rule(conn: sqlite3.Connection, rule: Rule | dict[str, Any] | str) -> Rule:
+    _ensure_write_lock(conn)
     parsed = _coerce_rule(rule)
     validate_pin_bounds(parsed, get_settings(conn))
     conn.execute(
@@ -56,6 +68,7 @@ def delete_rule(conn: sqlite3.Connection, rule_id: RuleId) -> None:
 
 
 def toggle_rule(conn: sqlite3.Connection, rule_id: RuleId, *, enabled: bool) -> Rule:
+    _ensure_write_lock(conn)
     rule = get_rule(conn, rule_id)
     enabled_value = parse_strict_bool({"enabled": enabled}, "enabled", required=True)
     updated = rule.model_copy(update={"enabled": enabled_value})
@@ -74,6 +87,7 @@ def apply_default_presets(
     *,
     overwrite_existing: bool = False,
 ) -> list[Rule]:
+    _ensure_write_lock(conn)
     existing_all = {r["id"] for r in fetch_all(conn, "SELECT id FROM rules")}
     written: list[Rule] = []
     for preset in build_default_school_presets(settings):

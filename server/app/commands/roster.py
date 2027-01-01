@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from datetime import datetime
+from typing import Any, Literal, cast
 
 from ..domain.models import (
     ClassGroup,
@@ -15,11 +16,12 @@ from ..domain.models import (
     EventId,
     ResourcePool,
     ResourcePoolId,
+    SessionId,
     Settings,
     Teacher,
     TeacherId,
 )
-from ..domain.ports import AgentSessionRecord
+from ..domain.ports import AgentSessionRecord, Proposal
 from ..domain.semantics import (
     ensure_unique_class_name,
     ensure_unique_course,
@@ -267,23 +269,69 @@ def reset_all(conn: sqlite3.Connection, *, confirm: bool = False) -> None:
     wipe_all(conn, reset_settings=True)
 
 
+def _now_text() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _messages_json(messages: list[dict[str, Any]]) -> str:
+    return json.dumps(
+        [dict(message) for message in messages],
+        ensure_ascii=False,
+    )
+
+
+def _session_from_row(row: dict[str, Any]) -> AgentSessionRecord:
+    messages = json.loads(str(row["messages_json"] or "[]"))
+    pending_raw = row["pending_proposal_json"]
+    pending = (
+        Proposal.model_validate_json(str(pending_raw)) if pending_raw else None
+    )
+    return AgentSessionRecord(
+        session_id=SessionId(str(row["session_id"])),
+        status=cast(
+            Literal["idle", "waiting_approval", "completed"],
+            str(row["status"]),
+        ),
+        messages=messages,
+        pending_proposal=pending,
+        guardrail_cursor=int(row.get("guardrail_cursor") or 0),
+        revision=int(row.get("revision") or 0),
+        updated_at=str(row.get("updated_at") or ""),
+    )
+
+
+def _load_session_row(
+    conn: sqlite3.Connection, session_id: str,
+) -> dict[str, Any] | None:
+    return fetch_one(
+        conn,
+        "SELECT * FROM agent_sessions WHERE session_id = ?",
+        (session_id,),
+    )
+
+
 def save_session(
     conn: sqlite3.Connection, session: AgentSessionRecord,
 ) -> AgentSessionRecord:
     sess = AgentSessionRecord.model_validate(session)
-    updated_at = sess.updated_at or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    messages_json = json.dumps([dict(m) for m in sess.messages], ensure_ascii=False)
+    updated_at = sess.updated_at or _now_text()
+    messages_json = _messages_json(sess.messages)
     pending_json = (
         sess.pending_proposal.model_dump_json() if sess.pending_proposal is not None else None
     )
+    existing = _load_session_row(conn, sess.session_id)
+    next_revision = (
+        int(existing.get("revision") or 0) + 1 if existing is not None else 1
+    )
     conn.execute(
         "INSERT INTO agent_sessions(session_id, status, messages_json, "
-        "pending_proposal_json, guardrail_cursor, updated_at) "
-        "VALUES (?, ?, ?, ?, ?, ?) "
+        "pending_proposal_json, guardrail_cursor, revision, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?) "
         "ON CONFLICT(session_id) DO UPDATE SET status = excluded.status, "
         "messages_json = excluded.messages_json, "
         "pending_proposal_json = excluded.pending_proposal_json, "
         "guardrail_cursor = excluded.guardrail_cursor, "
+        "revision = excluded.revision, "
         "updated_at = excluded.updated_at",
         (
             sess.session_id,
@@ -291,8 +339,205 @@ def save_session(
             messages_json,
             pending_json,
             int(sess.guardrail_cursor),
+            next_revision,
             updated_at,
         ),
     )
-    return sess.model_copy(update={"updated_at": updated_at})
+    return sess.model_copy(
+        update={"updated_at": updated_at, "revision": next_revision}
+    )
 
+
+def persist_session_turn(
+    conn: sqlite3.Connection,
+    session_id: str,
+    *,
+    base_revision: int,
+    status: str,
+    appended_messages: list[dict[str, Any]],
+    pending_proposal: Proposal | None,
+    guardrail_cursor: int,
+    updated_at: str,
+) -> AgentSessionRecord:
+    """Persist a conversation turn by appending only its new messages.
+
+    The read-modify-write runs under the caller's ``BEGIN IMMEDIATE`` lock.
+    Latest history is preserved and the UPDATE is guarded by the row revision
+    (true optimistic CAS). A concurrent pending proposal P2 in another runtime
+    is never cleared or replaced by a stale idle/completed turn or another
+    proposal; when two runtimes race to stage proposals, the already stored
+    proposal wins.
+    """
+    row = _load_session_row(conn, session_id)
+    timestamp = updated_at or _now_text()
+    appended = [dict(message) for message in appended_messages]
+    if row is None:
+        record = AgentSessionRecord(
+            session_id=SessionId(session_id),
+            status=cast(
+                Literal["idle", "waiting_approval", "completed"],
+                status,
+            ),
+            messages=appended,
+            pending_proposal=pending_proposal if status == "waiting_approval" else None,
+            guardrail_cursor=int(guardrail_cursor),
+            revision=1,
+            updated_at=timestamp,
+        )
+        conn.execute(
+            "INSERT INTO agent_sessions(session_id, status, messages_json, "
+            "pending_proposal_json, guardrail_cursor, revision, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                record.session_id,
+                record.status,
+                _messages_json(record.messages),
+                (
+                    record.pending_proposal.model_dump_json()
+                    if record.pending_proposal is not None
+                    else None
+                ),
+                int(record.guardrail_cursor),
+                record.revision,
+                record.updated_at,
+            ),
+        )
+        return record
+
+    latest = _session_from_row(row)
+    latest_pending = (
+        latest.pending_proposal
+        if latest.status == "waiting_approval"
+        else None
+    )
+    if latest_pending is not None:
+        if status == "waiting_approval" and pending_proposal is not None:
+            if pending_proposal.proposal_id != latest_pending.proposal_id:
+                # Optimistic CAS conflict: keep the newer pending proposal intact.
+                return latest
+            next_status = "waiting_approval"
+            next_pending: Proposal | None = latest_pending
+        else:
+            next_status = latest.status
+            next_pending = latest_pending
+        next_cursor = latest.guardrail_cursor
+    else:
+        next_status = status
+        next_pending = (
+            pending_proposal if status == "waiting_approval" else None
+        )
+        next_cursor = latest.guardrail_cursor
+
+    next_messages = [dict(message) for message in latest.messages] + appended
+    next_revision = latest.revision + 1
+    updated = conn.execute(
+        "UPDATE agent_sessions SET status = ?, messages_json = ?, "
+        "pending_proposal_json = ?, guardrail_cursor = ?, revision = ?, "
+        "updated_at = ? WHERE session_id = ? AND revision = ?",
+        (
+            next_status,
+            _messages_json(next_messages),
+            next_pending.model_dump_json() if next_pending is not None else None,
+            next_cursor,
+            next_revision,
+            timestamp,
+            session_id,
+            latest.revision,
+        ),
+    )
+    if updated.rowcount != 1:
+        raise sqlite3.OperationalError(
+            f"session CAS conflict for {session_id} at revision {latest.revision}"
+        )
+    return AgentSessionRecord(
+        session_id=SessionId(latest.session_id),
+        status=cast(
+            Literal["idle", "waiting_approval", "completed"],
+            next_status,
+        ),
+        messages=next_messages,
+        pending_proposal=next_pending,
+        guardrail_cursor=next_cursor,
+        revision=next_revision,
+        updated_at=timestamp,
+    )
+
+
+def finalize_proposal_approval(
+    conn: sqlite3.Connection,
+    session_id: str,
+    *,
+    approved_proposal_id: str,
+    appended_messages: list[dict[str, Any]],
+    updated_at: str,
+) -> bool:
+    """Append approval completion only if no newer pending proposal replaced it."""
+    row = _load_session_row(conn, session_id)
+    if row is None or row["status"] != "idle":
+        return False
+    latest = _session_from_row(row)
+    if latest.pending_proposal is not None:
+        if latest.pending_proposal.proposal_id != approved_proposal_id:
+            return False
+    next_messages = [dict(message) for message in latest.messages] + [
+        dict(message) for message in appended_messages
+    ]
+    timestamp = updated_at or _now_text()
+    next_revision = latest.revision + 1
+    updated = conn.execute(
+        "UPDATE agent_sessions SET status = 'idle', messages_json = ?, "
+        "pending_proposal_json = NULL, guardrail_cursor = ?, revision = ?, "
+        "updated_at = ? WHERE session_id = ? AND revision = ? AND status = 'idle'",
+        (
+            _messages_json(next_messages),
+            len(next_messages),
+            next_revision,
+            timestamp,
+            session_id,
+            latest.revision,
+        ),
+    )
+    return updated.rowcount == 1
+
+
+def reject_proposal(
+    conn: sqlite3.Connection,
+    session_id: str,
+    *,
+    expected_proposal_id: str,
+    expected_revision: int,
+    appended_messages: list[dict[str, Any]],
+    updated_at: str,
+) -> bool:
+    """Reject the expected pending proposal without clobbering concurrent state."""
+    row = _load_session_row(conn, session_id)
+    if row is None or row["status"] != "waiting_approval":
+        return False
+    latest = _session_from_row(row)
+    pending = latest.pending_proposal
+    if (
+        pending is None
+        or pending.proposal_id != expected_proposal_id
+        or latest.revision != expected_revision
+    ):
+        return False
+    next_messages = [dict(message) for message in latest.messages] + [
+        dict(message) for message in appended_messages
+    ]
+    timestamp = updated_at or _now_text()
+    next_revision = latest.revision + 1
+    updated = conn.execute(
+        "UPDATE agent_sessions SET status = 'idle', messages_json = ?, "
+        "pending_proposal_json = NULL, guardrail_cursor = ?, revision = ?, "
+        "updated_at = ? WHERE session_id = ? AND revision = ? "
+        "AND status = 'waiting_approval'",
+        (
+            _messages_json(next_messages),
+            len(next_messages),
+            next_revision,
+            timestamp,
+            session_id,
+            latest.revision,
+        ),
+    )
+    return updated.rowcount == 1

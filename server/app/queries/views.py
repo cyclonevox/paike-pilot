@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterable, Mapping
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +35,17 @@ from ..infra import connect_v2, fetch_all, fetch_one, get_settings, init_v2_db
 
 SNAPSHOT_CLASS_NAMES_KEY = "class_names"
 SNAPSHOT_TEACHER_NAMES_KEY = "teacher_names"
+
+
+@contextmanager
+def _read_only_transaction(conn) -> Any:
+    """Run multi-statement reads in one explicit read-only SQLite transaction."""
+    conn.execute("PRAGMA query_only = ON")
+    conn.execute("BEGIN")
+    try:
+        yield conn
+    finally:
+        conn.rollback()
 
 
 def run_record_from_row(row: dict[str, Any]) -> ScheduleRunRecord:
@@ -286,7 +298,7 @@ class SQLiteQueryService:
         teacher_id: TeacherId | None = None,
         course_short: str | None = None,
     ) -> list[Event]:
-        with connect_v2(self.db_path) as conn:
+        with connect_v2(self.db_path) as conn, _read_only_transaction(conn):
             events = _load_events(conn)
         if grade is not None:
             events = [e for e in events if e.grade == grade]
@@ -341,7 +353,7 @@ class SQLiteQueryService:
         *,
         run_id: RunId | None = None,
     ) -> ScheduleSnapshot | None:
-        with connect_v2(self.db_path) as conn:
+        with connect_v2(self.db_path) as conn, _read_only_transaction(conn):
             if run_id is not None:
                 run_row = fetch_one(
                     conn, "SELECT * FROM schedule_runs WHERE run_id = ?", (run_id,),
@@ -375,7 +387,29 @@ class SQLiteQueryService:
                 class_names = {}
                 teacher_names = {}
             record = run_record_from_row(run_row)
+            raw_settings = run_row.get("settings_snapshot_json")
+            settings_snapshot: Settings | None = None
+            if raw_settings:
+                try:
+                    settings_snapshot = Settings.model_validate_json(raw_settings)
+                except (TypeError, ValueError) as exc:
+                    raise DomainError(
+                        "CORRUPT_SETTINGS_SNAPSHOT",
+                        f"课表版本 {rid} 的设置快照损坏：{exc}",
+                        {"run_id": rid},
+                    ) from exc
             _ensure_snapshot_covers(events, tt_rows, up_rows, record, rid)
+            if len(tt_rows) != record.placed:
+                raise DomainError(
+                    "CORRUPT_TIMETABLE_SNAPSHOT",
+                    f"课表版本 {rid} 的 timetable 行数 {len(tt_rows)} "
+                    f"与版本记录 placed={record.placed} 不一致",
+                    {
+                        "run_id": rid,
+                        "timetable_rows": len(tt_rows),
+                        "placed": record.placed,
+                    },
+                )
             snapshot_events = sorted(events.values(), key=lambda e: e.id)
             class_ids = sorted({
                 cid for event in snapshot_events for cid in event.class_ids
@@ -437,6 +471,7 @@ class SQLiteQueryService:
                 events=snapshot_events,
                 class_names=resolved_class_names,
                 teacher_names=resolved_teacher_names,
+                settings=settings_snapshot,
             )
 
     def get_schedule(
@@ -491,5 +526,6 @@ class SQLiteQueryService:
             messages=messages,
             pending_proposal=pending,
             guardrail_cursor=int(row.get("guardrail_cursor") or 0),
+            revision=int(row.get("revision") or 0),
             updated_at=row["updated_at"] or "",
         )

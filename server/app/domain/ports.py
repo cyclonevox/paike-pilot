@@ -71,6 +71,7 @@ class ScheduleSnapshot(_FrozenDTO):
     events: list[Event] = Field(default_factory=list)
     class_names: dict[ClassId, str] = Field(default_factory=dict)
     teacher_names: dict[TeacherId, str] = Field(default_factory=dict)
+    settings: Settings | None = None
 
 
 # ---- Agent & HITL Approval DTOs ----
@@ -160,6 +161,7 @@ class AgentSessionRecord(_FrozenDTO):
     messages: list[dict[str, Any]] = Field(default_factory=list)
     pending_proposal: Proposal | None = None
     guardrail_cursor: int = Field(default=0, ge=0)
+    revision: int = Field(default=0, ge=0)
     updated_at: str = ""
 
     @model_validator(mode="after")
@@ -425,4 +427,38 @@ class CommandPort(Protocol):
         ...
 
     def save_session(self, session: AgentSessionRecord) -> AgentSessionRecord:
+        ...
+
+    def persist_session_turn(
+        self,
+        session_id: SessionId,
+        *,
+        base_revision: int,
+        status: Literal["idle", "waiting_approval", "completed"],
+        appended_messages: list[dict[str, Any]],
+        pending_proposal: Proposal | None,
+        guardrail_cursor: int,
+        updated_at: str,
+    ) -> AgentSessionRecord:
+        ...
+
+    def finalize_proposal_approval(
+        self,
+        session_id: SessionId,
+        *,
+        approved_proposal_id: str,
+        appended_messages: list[dict[str, Any]],
+        updated_at: str,
+    ) -> bool:
+        ...
+
+    def reject_proposal(
+        self,
+        session_id: SessionId,
+        *,
+        expected_proposal_id: str,
+        expected_revision: int,
+        appended_messages: list[dict[str, Any]],
+        updated_at: str,
+    ) -> bool:
         ...

@@ -52,6 +52,8 @@ class ScheduleCommands:
             )
         settings = self.query.get_settings()
         events = self.query.list_events()
+        class_names = {c.id: c.name for c in self.query.list_classes()}
+        teacher_names = {t.id: t.name for t in self.query.list_teachers()}
         rules = self.query.list_rules(enabled=True)
 
         base_placements = None
@@ -132,16 +134,17 @@ class ScheduleCommands:
         unplaced_count = sum(u.missing for u in result.unplaced)
         events_snapshot_json = encode_events_snapshot(
             events,
-            class_names={c.id: c.name for c in self.query.list_classes()},
-            teacher_names={t.id: t.name for t in self.query.list_teachers()},
+            class_names=class_names,
+            teacher_names=teacher_names,
         )
+        settings_snapshot_json = settings.model_dump_json()
         try:
             with connect_v2(self.db_path, immediate=True) as conn, transaction(conn):
                 conn.execute(
                     "INSERT INTO schedule_runs(run_id, base_run_id, status, placed, "
                     "unplaced_count, soft_penalty, diff_json, events_snapshot_json, "
-                    "seed, note, is_current) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
+                    "settings_snapshot_json, seed, note, is_current) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
                     (
                         run_id,
                         base_run_id,
@@ -151,6 +154,7 @@ class ScheduleCommands:
                         result.total_soft_penalty,
                         diff.model_dump_json() if diff is not None else None,
                         events_snapshot_json,
+                        settings_snapshot_json,
                         seed,
                         note,
                     ),
