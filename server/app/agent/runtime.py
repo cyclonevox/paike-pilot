@@ -6,10 +6,9 @@ import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
-from ..approval_cas import finalize_proposal_approval
 from ..domain import (
     AgentSessionRecord,
     AgentTurnResponse,
@@ -173,7 +172,7 @@ class AgentRuntime:
             except Exception as exc:
                 reply = f"大模型调用失败：{exc}"
                 history.append({"role": "assistant", "content": reply})
-                self._persist(
+                self._persist_turn(
                     session, status="idle", messages=history, pending_proposal=None
                 )
                 return AgentTurnResponse(
@@ -190,7 +189,7 @@ class AgentRuntime:
             if not raw_calls:
                 reply = content or "模型未返回可处理的回复，请补充需求后重试。"
                 history.append({"role": "assistant", "content": reply})
-                self._persist(
+                self._persist_turn(
                     session, status="idle", messages=history, pending_proposal=None
                 )
                 return AgentTurnResponse(
@@ -245,7 +244,7 @@ class AgentRuntime:
                             "ok": True,
                             "questions": questions,
                         })
-                        self._persist(
+                        self._persist_turn(
                             session,
                             status="idle",
                             messages=history,
@@ -322,7 +321,7 @@ class AgentRuntime:
             "未生成待审批提案。请补充或简化需求后重试。"
         )
         history.append({"role": "assistant", "content": reply})
-        self._persist(
+        self._persist_turn(
             session,
             status="idle",
             messages=history,
@@ -398,16 +397,6 @@ class AgentRuntime:
                 )
         else:
             summary = f"已应用 {applied_count} 项变更（未自动重排）。"
-        session = self.query_port.get_session(session_id)
-        if session is None:
-            session = AgentSessionRecord(
-                session_id=session_id,
-                status="idle",
-                messages=[],
-                pending_proposal=None,
-                updated_at=self._now(),
-            )
-        history = [dict(message) for message in session.messages]
         if schedule_error is not None:
             approval_summary = (
                 f"审批已完成：已批准并应用 {applied_count} 项变更，"
@@ -422,19 +411,29 @@ class AgentRuntime:
             approval_summary = (
                 f"审批已完成：已批准并应用 {applied_count} 项变更（未自动重排）。"
             )
-        history.append({"role": "assistant", "content": approval_summary})
-        db_path = getattr(self.command_port, "db_path", None)
-        if db_path is not None:
-            finalize_proposal_approval(
-                db_path,
+        finalize = getattr(self.command_port, "finalize_proposal_approval", None)
+        if callable(finalize):
+            finalize(
                 session_id,
                 approved_proposal_id=proposal.proposal_id,
-                messages=history,
-                guardrail_cursor=len(history),
+                appended_messages=[
+                    {"role": "assistant", "content": approval_summary}
+                ],
                 updated_at=self._now(),
             )
         else:
-            current = self.query_port.get_session(session_id)
+            session = self.query_port.get_session(session_id)
+            if session is None:
+                session = AgentSessionRecord(
+                    session_id=session_id,
+                    status="idle",
+                    messages=[],
+                    pending_proposal=None,
+                    updated_at=self._now(),
+                )
+            history = [dict(message) for message in session.messages]
+            history.append({"role": "assistant", "content": approval_summary})
+            current = session
             if (
                 current is not None
                 and current.status == "idle"
@@ -586,22 +585,46 @@ class AgentRuntime:
                 tool_trace=[],
             )
         proposal = session.pending_proposal
-        history: _MessageList = [dict(message) for message in session.messages]
         note = f"【已拒绝提案】{proposal.proposal_id}（{proposal.summary}）。"
         note += f"拒绝理由：{clean_reason}" if clean_reason else "拒绝理由：未说明。"
-        history.append({"role": "user", "content": note})
         reply = f"已拒绝提案「{proposal.summary}」"
         if clean_reason:
             reply += f"（理由：{clean_reason}）"
         reply += "，未写入任何变更；如需调整方案请直接说明。"
-        history.append({"role": "assistant", "content": reply})
-        self._persist(
-            session,
-            status="idle",
-            messages=history,
-            pending_proposal=None,
-            guardrail_cursor=len(history),
-        )
+        reject_op = getattr(self.command_port, "reject_proposal", None)
+        if callable(reject_op):
+            rejected = reject_op(
+                session_id,
+                expected_proposal_id=proposal.proposal_id,
+                expected_revision=session.revision,
+                appended_messages=[
+                    {"role": "user", "content": note},
+                    {"role": "assistant", "content": reply},
+                ],
+                updated_at=self._now(),
+            )
+            if not rejected:
+                latest = self.query_port.get_session(session_id)
+                current_status = latest.status if latest is not None else "idle"
+                return AgentTurnResponse(
+                    session_id=session_id,
+                    status=current_status,
+                    reply="提案状态已变化，未拒绝任何提案。",
+                    proposal=latest.pending_proposal if latest is not None else None,
+                    questions=[],
+                    tool_trace=[],
+                )
+        else:
+            history: _MessageList = [dict(message) for message in session.messages]
+            history.append({"role": "user", "content": note})
+            history.append({"role": "assistant", "content": reply})
+            self._persist(
+                session,
+                status="idle",
+                messages=history,
+                pending_proposal=None,
+                guardrail_cursor=len(history),
+            )
         return AgentTurnResponse(
             session_id=session_id,
             status="idle",
@@ -624,6 +647,34 @@ class AgentRuntime:
         record = session.model_copy(update=updates)
         self.command_port.save_session(record)
         return record
+
+    def _persist_turn(
+        self,
+        session: AgentSessionRecord,
+        *,
+        status: Literal["idle", "waiting_approval", "completed"],
+        messages: _MessageList,
+        pending_proposal: Proposal | None,
+    ) -> AgentSessionRecord:
+        base_count = len(session.messages)
+        appended = [dict(message) for message in messages[base_count:]]
+        persist_turn = getattr(self.command_port, "persist_session_turn", None)
+        if callable(persist_turn):
+            return persist_turn(
+                session.session_id,
+                base_revision=session.revision,
+                status=status,
+                appended_messages=appended,
+                pending_proposal=pending_proposal,
+                guardrail_cursor=session.guardrail_cursor,
+                updated_at=self._now(),
+            )
+        return self._persist(
+            session,
+            status=status,
+            messages=messages,
+            pending_proposal=pending_proposal,
+        )
 
     def _execute_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         try:
@@ -823,7 +874,7 @@ class AgentRuntime:
         if auto_dry_run:
             trace_entry["auto_dry_run"] = True
         trace.append(trace_entry)
-        self._persist(
+        self._persist_turn(
             session,
             status="waiting_approval",
             messages=history,

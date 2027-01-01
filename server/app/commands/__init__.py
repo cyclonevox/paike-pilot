@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import ValidationError
 
@@ -41,7 +41,13 @@ from ..domain.semantics import (
     parse_strict_bool,
     prepare_upsert_payload,
 )
-from ..infra import connect_v2, fetch_one, get_settings, init_v2_db
+from ..infra import (
+    connect_v2,
+    fetch_one,
+    get_settings,
+    init_v2_db,
+    set_settings,
+)
 from ..queries.views import SQLiteQueryService
 from . import roster
 from . import rules as rule_ops
@@ -85,7 +91,7 @@ class SQLiteCommandService:
     # ---- settings & roster ----
 
     def update_settings(self, settings: Settings) -> Settings:
-        with connect_v2(self.db_path) as conn:
+        with connect_v2(self.db_path, immediate=True) as conn:
             return roster.update_settings(conn, settings)
 
     def merge_settings(self, patch: dict[str, Any]) -> Settings:
@@ -136,19 +142,19 @@ class SQLiteCommandService:
     # ---- rules ----
 
     def upsert_rule(self, rule: Rule) -> Rule:
-        with connect_v2(self.db_path) as conn:
+        with connect_v2(self.db_path, immediate=True) as conn:
             return rule_ops.upsert_rule(conn, rule)
 
     def toggle_rule(self, rule_id: RuleId, *, enabled: bool) -> Rule:
-        with connect_v2(self.db_path) as conn:
+        with connect_v2(self.db_path, immediate=True) as conn:
             return rule_ops.toggle_rule(conn, rule_id, enabled=enabled)
 
     def delete_rule(self, rule_id: RuleId) -> None:
-        with connect_v2(self.db_path) as conn:
+        with connect_v2(self.db_path, immediate=True) as conn:
             rule_ops.delete_rule(conn, rule_id)
 
     def apply_default_presets(self, *, overwrite_existing: bool = False) -> list[Rule]:
-        with connect_v2(self.db_path) as conn:
+        with connect_v2(self.db_path, immediate=True) as conn:
             return rule_ops.apply_default_presets(
                 conn, get_settings(conn), overwrite_existing=overwrite_existing,
             )
@@ -176,12 +182,71 @@ class SQLiteCommandService:
         return self._schedule.revert_schedule(run_id)
 
     def reset_all(self, *, confirm: bool = False) -> None:
-        with connect_v2(self.db_path) as conn:
+        with connect_v2(self.db_path, immediate=True) as conn:
             roster.reset_all(conn, confirm=confirm)
 
     def save_session(self, session: AgentSessionRecord) -> AgentSessionRecord:
-        with connect_v2(self.db_path) as conn:
+        with connect_v2(self.db_path, immediate=True) as conn:
             return roster.save_session(conn, session)
+
+    def persist_session_turn(
+        self,
+        session_id: SessionId,
+        *,
+        base_revision: int,
+        status: Literal["idle", "waiting_approval", "completed"],
+        appended_messages: list[dict[str, Any]],
+        pending_proposal: Proposal | None,
+        guardrail_cursor: int,
+        updated_at: str,
+    ) -> AgentSessionRecord:
+        with connect_v2(self.db_path, immediate=True) as conn:
+            return roster.persist_session_turn(
+                conn,
+                session_id,
+                base_revision=base_revision,
+                status=status,
+                appended_messages=appended_messages,
+                pending_proposal=pending_proposal,
+                guardrail_cursor=guardrail_cursor,
+                updated_at=updated_at,
+            )
+
+    def finalize_proposal_approval(
+        self,
+        session_id: SessionId,
+        *,
+        approved_proposal_id: str,
+        appended_messages: list[dict[str, Any]],
+        updated_at: str,
+    ) -> bool:
+        with connect_v2(self.db_path, immediate=True) as conn:
+            return roster.finalize_proposal_approval(
+                conn,
+                session_id,
+                approved_proposal_id=approved_proposal_id,
+                appended_messages=appended_messages,
+                updated_at=updated_at,
+            )
+
+    def reject_proposal(
+        self,
+        session_id: SessionId,
+        *,
+        expected_proposal_id: str,
+        expected_revision: int,
+        appended_messages: list[dict[str, Any]],
+        updated_at: str,
+    ) -> bool:
+        with connect_v2(self.db_path, immediate=True) as conn:
+            return roster.reject_proposal(
+                conn,
+                session_id,
+                expected_proposal_id=expected_proposal_id,
+                expected_revision=expected_revision,
+                appended_messages=appended_messages,
+                updated_at=updated_at,
+            )
 
     # ---- atomic mutation batches ----
 
@@ -192,7 +257,9 @@ class SQLiteCommandService:
             return 0
         with connect_v2(self.db_path, immediate=True) as conn:
             if replace_existing:
+                preserved_settings = get_settings(conn)
                 roster.reset_all(conn, confirm=True)
+                set_settings(conn, preserved_settings)
             for mutation in mutations:
                 self._apply_one(conn, mutation)
         return len(mutations)
@@ -204,7 +271,7 @@ class SQLiteCommandService:
         with connect_v2(self.db_path, immediate=True) as conn:
             row = fetch_one(
                 conn,
-                "SELECT status, pending_proposal_json FROM agent_sessions "
+                "SELECT status, pending_proposal_json, revision FROM agent_sessions "
                 "WHERE session_id = ?",
                 (session_id,),
             )
@@ -241,11 +308,19 @@ class SQLiteCommandService:
                 )
             for mutation in proposal.mutations:
                 self._apply_one(conn, mutation)
-            conn.execute(
+            updated = conn.execute(
                 "UPDATE agent_sessions SET status = 'idle', "
-                "pending_proposal_json = NULL WHERE session_id = ?",
-                (session_id,),
+                "pending_proposal_json = NULL, revision = revision + 1, "
+                "updated_at = datetime('now', 'localtime') "
+                "WHERE session_id = ? AND revision = ?",
+                (session_id, int(row["revision"] or 0)),
             )
+            if updated.rowcount != 1:
+                raise DomainError(
+                    "CONFLICT",
+                    "提案状态已被并发修改，未应用本次审批。",
+                    {"session_id": session_id},
+                )
             return ProposalClaimResult(
                 claimed=True,
                 applied_count=len(proposal.mutations),
