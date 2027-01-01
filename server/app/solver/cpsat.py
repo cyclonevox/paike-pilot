@@ -32,6 +32,7 @@ from ..domain.models import (
     Event,
     EventId,
     Placement,
+    RuleId,
     ScheduleDiff,
     Settings,
     SoftPenaltyItem,
@@ -73,8 +74,8 @@ def _event_demand(ev: Event, rule: ResourceCapacityRule) -> int:
         return max(1, len(ev.class_ids))
     if rule.demand_mode == "pool":
         if rule.pool_id is None:
-            return 1
-        return int(ev.resource_demands.get(rule.pool_id, 1))
+            return 0
+        return int(ev.resource_demands.get(rule.pool_id, 0))
     return 1
 
 
@@ -82,23 +83,47 @@ def _active_rules(rules: list[Rule]) -> list[Rule]:
     return [r for r in rules if r.enabled]
 
 
+@dataclass(frozen=True)
+class _BlockSpec:
+    size: int
+    min_blocks: int
+    rule_id: RuleId
+    allowed_starts: frozenset[tuple[int, int]]
+
+
 def _extract_block_specs(
     events: list[Event],
     rules: list[Rule],
-) -> dict[str, tuple[int, int, str]]:
-    """Map event_id -> (size, min_blocks, rule_id) from hard block SequenceRules."""
-    specs: dict[str, tuple[int, int, str]] = {}
+    settings: Settings,
+) -> dict[str, _BlockSpec]:
+    """Map event_id -> hard block spec, honoring the rule's ``slots`` scope."""
+    specs: dict[str, _BlockSpec] = {}
+    days = settings.days_per_week
+    periods = settings.periods_per_day
     for rule in rules:
         if not isinstance(rule, SequenceRule) or rule.mode != "block" or not rule.hard:
             continue
         if not rule.enabled or rule.size < 2 or rule.min_blocks < 1:
             continue
+        allowed = rule.slots.expand(settings)
+        max_start = periods - rule.size + 1
+        allowed_starts = frozenset(
+            (d, p)
+            for d in range(1, days + 1)
+            for p in range(1, max_start + 1)
+            if all((d, p + off) in allowed for off in range(rule.size))
+        )
         for ev in events:
             if not rule.selector.matches(ev):
                 continue
             prev = specs.get(ev.id)
-            if prev is None or (rule.min_blocks, rule.size) > (prev[1], prev[0]):
-                specs[ev.id] = (rule.size, rule.min_blocks, rule.id)
+            if prev is None or (rule.min_blocks, rule.size) > (
+                prev.min_blocks,
+                prev.size,
+            ):
+                specs[ev.id] = _BlockSpec(
+                    rule.size, rule.min_blocks, rule.id, allowed_starts
+                )
     return specs
 
 
@@ -129,7 +154,7 @@ def _domain_deficits(
 def _create_event_vars(
     model: cp_model.CpModel,
     events: list[Event],
-    block_specs: dict[str, tuple[int, int, str]],
+    block_specs: dict[str, _BlockSpec],
     settings: Settings,
 ) -> tuple[
     dict[tuple[str, int, int], cp_model.IntVar],
@@ -149,13 +174,15 @@ def _create_event_vars(
 
     for ev in events:
         b_info = block_specs.get(ev.id)
-        b_size = b_info[0] if b_info else 1
-        b_min = b_info[1] if b_info else 0
+        b_size = b_info.size if b_info else 1
+        b_min = b_info.min_blocks if b_info else 0
         if b_min > 0:
             for d in range(1, days + 1):
                 for p in range(1, periods + 1):
                     s1[(ev.id, d, p)] = model.NewBoolVar(f"s1_{ev.id}_{d}_{p}")
-                    if p <= periods - b_size + 1:
+            if b_info is not None:
+                for d, p in sorted(b_info.allowed_starts):
+                    if 1 <= d <= days and p <= periods - b_size + 1:
                         sb[(ev.id, d, p)] = model.NewBoolVar(f"sb_{ev.id}_{d}_{p}")
             for d in range(1, days + 1):
                 for p in range(1, periods + 1):
@@ -166,7 +193,9 @@ def _create_event_vars(
                         max(1, p - b_size + 1),
                         min(p, periods - b_size + 1) + 1,
                     ):
-                        terms.append(sb[(ev.id, d, p0)])
+                        var = sb.get((ev.id, d, p0))
+                        if var is not None:
+                            terms.append(var)
                     model.Add(sum(terms) == o)
         else:
             for d in range(1, days + 1):
@@ -182,7 +211,7 @@ def _add_count_constraints(
     events: list[Event],
     s1: dict[tuple[str, int, int], cp_model.IntVar],
     sb: dict[tuple[str, int, int], cp_model.IntVar],
-    block_specs: dict[str, tuple[int, int, str]],
+    block_specs: dict[str, _BlockSpec],
     *,
     partial_mode: bool,
     fixed_deficits: dict[str, int],
@@ -199,8 +228,8 @@ def _add_count_constraints(
 
     for ev in events:
         b_info = block_specs.get(ev.id)
-        b_size = b_info[0] if b_info else 1
-        b_min = b_info[1] if b_info else 0
+        b_size = b_info.size if b_info else 1
+        b_min = b_info.min_blocks if b_info else 0
         ev_def = fixed_deficits.get(ev.id, 0)
         all_s1 = s1_by_event[ev.id]
         if b_min > 0:
@@ -275,7 +304,7 @@ def _compile_rule(
     s1: dict[tuple[str, int, int], cp_model.IntVar],
     sb: dict[tuple[str, int, int], cp_model.IntVar],
     occ: dict[tuple[str, int, int], cp_model.IntVar],
-    block_specs: dict[str, tuple[int, int, str]],
+    block_specs: dict[str, _BlockSpec],
     settings: Settings,
     objective_terms: list[cp_model.LinearExpr],
     *,
@@ -503,11 +532,20 @@ def _add_sequence(
         matched = [ev for ev in events if rule.selector.matches(ev)]
         if not matched:
             return
+        allowed_slots = rule.slots.expand(settings)
         max_start = periods - rule.size + 1
         for ev in matched:
             bvars: dict[tuple[int, int], cp_model.IntVar] = {}
             for d in range(1, days + 1):
-                for p in range(1, max_start + 1):
+                day_starts = [
+                    p
+                    for p in range(1, max_start + 1)
+                    if all(
+                        (d, p + off) in allowed_slots
+                        for off in range(rule.size)
+                    )
+                ]
+                for p in day_starts:
                     b = model.NewBoolVar(f"sblk_{rule.id}_{ev.id}_{d}_{p}")
                     bvars[(d, p)] = b
                     for off in range(rule.size):
@@ -515,10 +553,8 @@ def _add_sequence(
                 for t in range(1, periods + 1):
                     covering = [
                         bvars[(d, p0)]
-                        for p0 in range(
-                            max(1, t - rule.size + 1),
-                            min(t, max_start) + 1,
-                        )
+                        for p0 in day_starts
+                        if p0 <= t <= p0 + rule.size - 1
                     ]
                     if len(covering) > 1:
                         model.Add(sum(covering) <= 1)
@@ -543,10 +579,18 @@ def _add_sequence(
         return
 
     if rule.mode == "isolated":
+        allowed_slots = rule.slots.expand(settings)
         matched = [ev for ev in events if rule.selector.matches(ev)]
+        if not matched or not allowed_slots:
+            return
         for ev in matched:
             for d in range(1, days + 1):
                 for p in range(1, periods):
+                    if (
+                        (d, p) not in allowed_slots
+                        or (d, p + 1) not in allowed_slots
+                    ):
+                        continue
                     pair = occ[(ev.id, d, p)] + occ[(ev.id, d, p + 1)]
                     if rule.hard:
                         ct = model.Add(pair <= 1)
@@ -720,16 +764,18 @@ def _soft_sequence_violations(
     settings: Settings,
 ) -> int:
     if rule.mode == "block":
+        allowed = rule.slots.expand(settings)
         violations = 0
         for ev in events:
             if not rule.selector.matches(ev):
                 continue
             by_day: dict[int, list[int]] = defaultdict(list)
             for pl in by_event.get(ev.id, ()):
-                by_day[pl.day].append(pl.period)
+                if (pl.day, pl.period) in allowed:
+                    by_day[pl.day].append(pl.period)
             blocks_found = 0
             for _d, ps in by_day.items():
-                ps_sorted = sorted(ps)
+                ps_sorted = sorted(set(ps))
                 if not ps_sorted:
                     continue
                 run = 1
@@ -747,15 +793,17 @@ def _soft_sequence_violations(
         return violations
 
     if rule.mode == "isolated":
+        allowed = rule.slots.expand(settings)
         violations = 0
         for ev in events:
             if not rule.selector.matches(ev):
                 continue
             iso_by_day: dict[int, list[int]] = defaultdict(list)
             for pl in by_event.get(ev.id, ()):
-                iso_by_day[pl.day].append(pl.period)
+                if (pl.day, pl.period) in allowed:
+                    iso_by_day[pl.day].append(pl.period)
             for _d, ps in iso_by_day.items():
-                ps_sorted = sorted(ps)
+                ps_sorted = sorted(set(ps))
                 for a, b in zip(ps_sorted, ps_sorted[1:]):
                     if b - a == 1:
                         violations += 1
@@ -904,7 +952,7 @@ def _solve_pass(
     model = cp_model.CpModel()
     days = settings.days_per_week
     periods = settings.periods_per_day
-    block_specs = _extract_block_specs(events, active_rules)
+    block_specs = _extract_block_specs(events, active_rules, settings)
     fixed_deficits = fixed_deficits or {}
 
     s1, sb, occ = _create_event_vars(model, events, block_specs, settings)
@@ -953,8 +1001,8 @@ def _solve_pass(
 
         for ev in events:
             b_info = block_specs.get(ev.id)
-            b_size = b_info[0] if b_info else 1
-            b_min = b_info[1] if b_info else 0
+            b_size = b_info.size if b_info else 1
+            b_min = b_info.min_blocks if b_info else 0
             for d in range(1, days + 1):
                 ps = sorted(hint_by_ev_day.get((ev.id, d), []))
                 ps_set = set(ps)
@@ -1038,8 +1086,8 @@ def _solve_pass(
     placements: list[Placement] = []
     for ev in events:
         b_info = block_specs.get(ev.id)
-        b_size = b_info[0] if b_info else 1
-        b_min = b_info[1] if b_info else 0
+        b_size = b_info.size if b_info else 1
+        b_min = b_info.min_blocks if b_info else 0
         m_idx = 0
         for d in range(1, days + 1):
             for p in range(1, periods + 1):
@@ -1263,13 +1311,7 @@ def solve(
     if final_res.status == "MODEL_INVALID":
         return final_res
     if final_res.status in ("INFEASIBLE", "UNKNOWN"):
-        return _populate_infeasible_conflicts(
-            min_miss_res,
-            events,
-            active_rules,
-            settings,
-            time_limit_sec=time_limit_sec,
-        )
+        return min_miss_res
 
     total_wall = time.perf_counter() - t_total
     merged_stats = SolveStats(
@@ -1326,7 +1368,7 @@ def diagnose_conflicts(
         assumptions[r.id] = lit
         lit_to_rule_id[lit.Index()] = r.id
 
-    block_specs = _extract_block_specs(events, hard_rules)
+    block_specs = _extract_block_specs(events, hard_rules, settings)
     s1, sb, occ = _create_event_vars(model, events, block_specs, settings)
 
     for ev in events:
@@ -1338,11 +1380,12 @@ def diagnose_conflicts(
         model.Add(sum(all_occ) == ev.weekly_count)
         b_info = block_specs.get(ev.id)
         if b_info is not None:
-            b_size, b_min, b_rule_id = b_info
+            b_min = b_info.min_blocks
+            b_rule_id = b_info.rule_id
             all_sb = [
-                sb[(ev.id, d, p)]
-                for d in range(1, days + 1)
-                for p in range(1, periods - b_size + 2)
+                var
+                for (event_id, _d, _p), var in sb.items()
+                if event_id == ev.id
             ]
             lit = assumptions[b_rule_id]
             if all_sb:
