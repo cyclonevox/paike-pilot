@@ -352,7 +352,6 @@ def persist_session_turn(
     conn: sqlite3.Connection,
     session_id: str,
     *,
-    base_revision: int,
     status: str,
     appended_messages: list[dict[str, Any]],
     pending_proposal: Proposal | None,
@@ -361,12 +360,13 @@ def persist_session_turn(
 ) -> AgentSessionRecord:
     """Persist a conversation turn by appending only its new messages.
 
-    The read-modify-write runs under the caller's ``BEGIN IMMEDIATE`` lock.
-    Latest history is preserved and the UPDATE is guarded by the row revision
-    (true optimistic CAS). A concurrent pending proposal P2 in another runtime
-    is never cleared or replaced by a stale idle/completed turn or another
-    proposal; when two runtimes race to stage proposals, the already stored
-    proposal wins.
+    The read-modify-write runs under the caller's ``BEGIN IMMEDIATE`` lock, so
+    the row revision read inside this transaction is the CAS base. Latest
+    history is preserved and the UPDATE is guarded by that revision. A
+    concurrent pending proposal P2 in another runtime is never cleared or
+    replaced by a stale idle/completed turn or another proposal; when two
+    runtimes race to stage proposals, the already stored proposal wins and the
+    stored record is returned so the caller can surface the newer proposal.
     """
     row = _load_session_row(conn, session_id)
     timestamp = updated_at or _now_text()

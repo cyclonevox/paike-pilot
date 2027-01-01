@@ -41,11 +41,17 @@ SNAPSHOT_TEACHER_NAMES_KEY = "teacher_names"
 def _read_only_transaction(conn) -> Any:
     """Run multi-statement reads in one explicit read-only SQLite transaction."""
     conn.execute("PRAGMA query_only = ON")
-    conn.execute("BEGIN")
+    begun = False
     try:
+        conn.execute("BEGIN")
+        begun = True
         yield conn
     finally:
-        conn.rollback()
+        try:
+            if begun:
+                conn.rollback()
+        finally:
+            conn.execute("PRAGMA query_only = OFF")
 
 
 def run_record_from_row(row: dict[str, Any]) -> ScheduleRunRecord:

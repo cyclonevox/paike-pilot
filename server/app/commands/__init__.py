@@ -193,7 +193,6 @@ class SQLiteCommandService:
         self,
         session_id: SessionId,
         *,
-        base_revision: int,
         status: Literal["idle", "waiting_approval", "completed"],
         appended_messages: list[dict[str, Any]],
         pending_proposal: Proposal | None,
@@ -204,7 +203,6 @@ class SQLiteCommandService:
             return roster.persist_session_turn(
                 conn,
                 session_id,
-                base_revision=base_revision,
                 status=status,
                 appended_messages=appended_messages,
                 pending_proposal=pending_proposal,

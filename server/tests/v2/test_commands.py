@@ -1,6 +1,7 @@
 """Wave 2 Track 2B tests: commands, queries, presets, verifier gate, and Excel I/O."""
 from __future__ import annotations
 
+import inspect
 import json
 import threading
 import time
@@ -900,6 +901,34 @@ def test_save_and_get_agent_session(env):
     assert loaded.status == "completed"
     assert loaded.pending_proposal is None
     assert env.q.get_session("sess_missing") is None
+
+
+def test_persist_session_turn_removed_unused_base_revision(env):
+    from app.commands import roster
+    from app.domain.ports import CommandPort
+
+    for method in (
+        CommandPort.persist_session_turn,
+        SQLiteCommandService.persist_session_turn,
+        roster.persist_session_turn,
+    ):
+        assert "base_revision" not in inspect.signature(method).parameters
+
+    saved = env.cmd.save_session(
+        AgentSessionRecord(session_id="sess_turn", status="idle", messages=[])
+    )
+    assert saved.revision == 1
+    updated = env.cmd.persist_session_turn(
+        "sess_turn",
+        status="idle",
+        appended_messages=[{"role": "user", "content": "继续"}],
+        pending_proposal=None,
+        guardrail_cursor=0,
+        updated_at="2026-01-01 00:00:00",
+    )
+    assert updated.revision == 2
+    assert updated.messages == [{"role": "user", "content": "继续"}]
+    assert env.q.get_session("sess_turn") == updated
 
 
 def test_run_schedule_passes_through_unknown_and_model_invalid(env):

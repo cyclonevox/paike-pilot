@@ -433,7 +433,6 @@ class CommandPort(Protocol):
         self,
         session_id: SessionId,
         *,
-        base_revision: int,
         status: Literal["idle", "waiting_approval", "completed"],
         appended_messages: list[dict[str, Any]],
         pending_proposal: Proposal | None,

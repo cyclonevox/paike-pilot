@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import pytest
 from app.agent import ScriptedLLMTransport
@@ -18,7 +19,7 @@ from app.domain import (
     SlotSelector,
 )
 from app.main import create_app
-from app.solver import diagnose_conflicts, solve
+from app.solver import cpsat, diagnose_conflicts, solve
 from app.verifier import verify_schedule
 from fastapi.testclient import TestClient
 
@@ -188,6 +189,161 @@ def test_sequence_block_slots_solve_and_verify() -> None:
     )
 
 
+def test_sequence_block_empty_allowed_starts_degenerate_branch() -> None:
+    settings = Settings(days_per_week=1, periods_per_day=3, morning_periods=1)
+    ev = _event("ev_degenerate", "物理", "c1", "t1", weekly_count=2)
+    hard_block = SequenceRule(
+        id="block_non_adjacent_slots",
+        mode="block",
+        selector=EventSelector(event_ids=("ev_degenerate",)),
+        size=2,
+        min_blocks=1,
+        slots=SlotSelector(days=(1,), periods=(1, 3)),
+        hard=True,
+    )
+    for allow_partial in (True, False):
+        res = solve(
+            [ev],
+            [hard_block],
+            settings,
+            allow_partial=allow_partial,
+            time_limit_sec=5,
+        )
+        assert res.status == "INFEASIBLE"
+        assert res.placements == []
+        assert res.unplaced == []
+
+    core, stats = diagnose_conflicts(
+        [ev], [hard_block], settings, time_limit_sec=5
+    )
+    assert stats.status == "INFEASIBLE"
+    assert core == ["block_non_adjacent_slots"]
+
+    placed = [
+        _placement(ev, 1, 1, meeting_index=0),
+        _placement(ev, 1, 3, meeting_index=1),
+    ]
+    rep_hard = verify_schedule([ev], [hard_block], placed, [], settings)
+    assert not rep_hard.passed
+    assert any(
+        violation.code == "SEQUENCE_BLOCK"
+        and violation.rule_id == "block_non_adjacent_slots"
+        and violation.severity == "hard"
+        for violation in rep_hard.violations
+    )
+
+    soft_block = SequenceRule(
+        id="soft_block_non_adjacent_slots",
+        mode="block",
+        selector=EventSelector(event_ids=("ev_degenerate",)),
+        size=2,
+        min_blocks=2,
+        slots=SlotSelector(days=(1,), periods=(1, 3)),
+        hard=False,
+        weight=7,
+    )
+    soft_res = solve(
+        [ev], [soft_block], settings, allow_partial=False, time_limit_sec=5
+    )
+    assert soft_res.status in ("OPTIMAL", "FEASIBLE")
+    assert soft_res.total_soft_penalty == 2 * 7
+    assert any(
+        item.rule_id == "soft_block_non_adjacent_slots"
+        and item.violations == 2
+        and item.penalty == 14
+        for item in soft_res.soft_penalties
+    )
+    rep_soft = verify_schedule(
+        [ev],
+        [soft_block],
+        soft_res.placements,
+        soft_res.unplaced,
+        settings,
+    )
+    assert rep_soft.passed
+    assert rep_soft.recomputed_soft_penalty == 14
+    assert any(
+        warning.rule_id == "soft_block_non_adjacent_slots"
+        and warning.penalty == 14
+        for warning in rep_soft.warnings
+    )
+
+
+def test_phase2b_warm_start_with_slots_and_sparse_sb_guards(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = Settings(days_per_week=2, periods_per_day=4, morning_periods=2)
+    block_ev = _event("ev_block", "物理", "c1", "t_block", weekly_count=3)
+    filler_ev = _event("ev_filler", "数学", "c1", "t_filler", weekly_count=6)
+    block = SequenceRule(
+        id="block_tue_p3_p4",
+        mode="block",
+        selector=EventSelector(event_ids=("ev_block",)),
+        size=2,
+        min_blocks=1,
+        slots=SlotSelector(days=(2,), periods=(3, 4)),
+        hard=True,
+    )
+    soft = AvailabilityRule(
+        id="soft_block_tue_p3",
+        selector=EventSelector(event_ids=("ev_block",)),
+        slots=SlotSelector(days=(2,), periods=(3,)),
+        hard=False,
+        weight=10,
+    )
+    base = [
+        _placement(block_ev, 1, 1, meeting_index=0),
+        _placement(block_ev, 1, 2, meeting_index=1),
+        _placement(block_ev, 1, 3, meeting_index=2),
+        _placement(filler_ev, 1, 4, meeting_index=0),
+        _placement(filler_ev, 2, 1, meeting_index=1),
+        _placement(filler_ev, 2, 2, meeting_index=2),
+        _placement(filler_ev, 2, 3, meeting_index=3),
+        _placement(filler_ev, 2, 4, meeting_index=4),
+    ]
+    calls: list[dict[str, Any]] = []
+    real_solve_pass = cpsat._solve_pass
+
+    def spy(*args: Any, **kwargs: Any):
+        calls.append(
+            {
+                "partial_mode": kwargs.get("partial_mode"),
+                "optimize_soft": kwargs.get("optimize_soft"),
+                "hint_placements": kwargs.get("hint_placements"),
+                "base_placements": kwargs.get("base_placements"),
+            }
+        )
+        return real_solve_pass(*args, **kwargs)
+
+    monkeypatch.setattr(cpsat, "_solve_pass", spy)
+    result = solve(
+        [block_ev, filler_ev],
+        [block, soft],
+        settings,
+        allow_partial=True,
+        base_placements=base,
+        base_soft_penalty=0,
+        time_limit_sec=5,
+    )
+    assert [call["partial_mode"] for call in calls] == [False, True, True]
+    assert [call["optimize_soft"] for call in calls] == [True, False, True]
+    assert calls[2]["hint_placements"]
+    assert calls[2]["base_placements"] == base
+    assert result.status == "PARTIAL"
+    assert sum(item.missing for item in result.unplaced) == 1
+    assert result.total_soft_penalty == 10
+    block_meetings = [
+        placement
+        for placement in result.placements
+        if placement.event_id == "ev_block" and placement.duration == 2
+    ]
+    assert sorted((placement.day, placement.period) for placement in block_meetings) == [
+        (2, 3),
+        (2, 4),
+    ]
+    _assert_parity([block_ev, filler_ev], [block, soft], settings, result)
+
+
 def test_sequence_isolated_slots_solve_and_verify() -> None:
     settings = Settings(days_per_week=2, periods_per_day=4, morning_periods=2)
     ev = _event("ev_iso", "历史", "c1", "t1", weekly_count=2)
@@ -320,6 +476,9 @@ def test_sequence_isolated_slots_solve_and_verify() -> None:
 
 
 def test_pool_demand_missing_counts_as_zero_in_solver_and_verifier() -> None:
+    from app.solver.cpsat import _event_demand as solver_event_demand
+    from app.verifier.checker import _event_demand as verifier_event_demand
+
     settings = Settings(days_per_week=1, periods_per_day=1, morning_periods=1)
     declared = _event(
         "ev_lab2",
@@ -411,6 +570,35 @@ def test_pool_demand_missing_counts_as_zero_in_solver_and_verifier() -> None:
         v.code == "RESOURCE_CAPACITY" and v.rule_id == "lab_k2"
         for v in rep_over.violations
     )
+
+    # Bypass model validation deliberately: this locks the defensive default
+    # branch for a pool rule whose pool_id is missing/null at runtime.
+    no_pool_cap = hard_cap.model_copy(
+        update={"id": "pool_none_default_zero", "capacity": 1, "pool_id": None}
+    )
+    assert solver_event_demand(declared, no_pool_cap) == 0
+    assert solver_event_demand(undeclared, no_pool_cap) == 0
+    assert verifier_event_demand(declared, no_pool_cap) == 0
+    assert verifier_event_demand(undeclared, no_pool_cap) == 0
+    res_none = solve(
+        [declared, undeclared],
+        [no_pool_cap],
+        settings,
+        allow_partial=False,
+        time_limit_sec=5,
+    )
+    assert res_none.status in ("OPTIMAL", "FEASIBLE")
+    assert sorted(
+        (p.event_id, p.day, p.period) for p in res_none.placements
+    ) == [("ev_lab2", 1, 1), ("ev_other", 1, 1)]
+    rep_none = verify_schedule(
+        [declared, undeclared],
+        [no_pool_cap],
+        res_none.placements,
+        res_none.unplaced,
+        settings,
+    )
+    assert rep_none.passed
 
 
 @pytest.mark.parametrize(
