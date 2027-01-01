@@ -53,8 +53,8 @@ def _event_demand(ev: Event, rule: ResourceCapacityRule) -> int:
         return max(1, len(ev.class_ids))
     if rule.demand_mode == "pool":
         if rule.pool_id is None:
-            return 1
-        return int(ev.resource_demands.get(rule.pool_id, 1))
+            return 0
+        return int(ev.resource_demands.get(rule.pool_id, 0))
     return 1
 
 
@@ -539,11 +539,14 @@ def _check_resource_capacity(
 
 
 def _periods_by_day(
-    ev: Event, by_event: dict[EventId, list[Placement]]
+    ev: Event,
+    by_event: dict[EventId, list[Placement]],
+    allowed: frozenset[tuple[int, int]] | None = None,
 ) -> dict[int, list[int]]:
     by_day: dict[int, list[int]] = defaultdict(list)
     for pl in by_event.get(ev.id, ()):
-        by_day[pl.day].append(pl.period)
+        if allowed is None or (pl.day, pl.period) in allowed:
+            by_day[pl.day].append(pl.period)
     return by_day
 
 
@@ -557,13 +560,14 @@ def _check_sequence(
     rep: _Collector,
 ) -> None:
     if rule.mode == "block":
+        allowed = rule.slots.expand(settings)
         for ev in events:
             if not rule.selector.matches(ev):
                 continue
-            by_day = _periods_by_day(ev, by_event)
+            by_day = _periods_by_day(ev, by_event, allowed)
             blocks_found = 0
             for _d, ps in by_day.items():
-                ps_sorted = sorted(ps)
+                ps_sorted = sorted(set(ps))
                 if not ps_sorted:
                     continue
                 run = 1
@@ -603,13 +607,14 @@ def _check_sequence(
         return
 
     if rule.mode == "isolated":
+        allowed = rule.slots.expand(settings)
         for ev in events:
             if not rule.selector.matches(ev):
                 continue
-            by_day = _periods_by_day(ev, by_event)
+            by_day = _periods_by_day(ev, by_event, allowed)
             adj = 0
             for d, ps in by_day.items():
-                ps_sorted = sorted(ps)
+                ps_sorted = sorted(set(ps))
                 for a, b in zip(ps_sorted, ps_sorted[1:]):
                     if b - a == 1:
                         adj += 1

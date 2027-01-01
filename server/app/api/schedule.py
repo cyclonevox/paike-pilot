@@ -16,7 +16,7 @@ router = APIRouter(prefix="/api/v2", tags=["v2-schedule"])
 class RunRequest(BaseModel):
     base_run_id: str | None = None
     allow_partial: bool = True
-    perturbation_weight: int = 50
+    perturbation_weight: int = Field(default=50, ge=0)
     seed: int = 42
     note: str | None = None
 
@@ -29,7 +29,7 @@ class DryRunRequest(BaseModel):
 
 class DiagnoseRequest(BaseModel):
     candidate_mutations: list[Mutation] = Field(default_factory=list)
-    time_limit_sec: float = 15.0
+    time_limit_sec: float = Field(default=15.0, gt=0, le=300)
 
 
 class RevertRequest(BaseModel):
