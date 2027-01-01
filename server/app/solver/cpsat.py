@@ -174,16 +174,14 @@ def _create_event_vars(
 
     for ev in events:
         b_info = block_specs.get(ev.id)
-        b_size = b_info.size if b_info else 1
-        b_min = b_info.min_blocks if b_info else 0
-        if b_min > 0:
+        if b_info is not None and b_info.min_blocks > 0:
+            b_size = b_info.size
             for d in range(1, days + 1):
                 for p in range(1, periods + 1):
                     s1[(ev.id, d, p)] = model.NewBoolVar(f"s1_{ev.id}_{d}_{p}")
-            if b_info is not None:
-                for d, p in sorted(b_info.allowed_starts):
-                    if 1 <= d <= days and p <= periods - b_size + 1:
-                        sb[(ev.id, d, p)] = model.NewBoolVar(f"sb_{ev.id}_{d}_{p}")
+            for d, p in sorted(b_info.allowed_starts):
+                if 1 <= d <= days and 1 <= p <= periods - b_size + 1:
+                    sb[(ev.id, d, p)] = model.NewBoolVar(f"sb_{ev.id}_{d}_{p}")
             for d in range(1, days + 1):
                 for p in range(1, periods + 1):
                     o = model.NewBoolVar(f"occ_{ev.id}_{d}_{p}")
@@ -1022,9 +1020,10 @@ def _solve_pass(
                     model.AddHint(occ[(ev.id, d, p)], 1 if in_hint else 0)
                     if b_min > 0:
                         model.AddHint(s1[(ev.id, d, p)], 1 if p in ps_set else 0)
-                        if (ev.id, d, p) in sb:
+                        sb_var = sb.get((ev.id, d, p))
+                        if sb_var is not None:
                             model.AddHint(
-                                sb[(ev.id, d, p)],
+                                sb_var,
                                 1 if p in block_starts else 0,
                             )
 

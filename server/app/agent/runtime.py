@@ -662,7 +662,6 @@ class AgentRuntime:
         if callable(persist_turn):
             return persist_turn(
                 session.session_id,
-                base_revision=session.revision,
                 status=status,
                 appended_messages=appended,
                 pending_proposal=pending_proposal,
@@ -874,17 +873,38 @@ class AgentRuntime:
         if auto_dry_run:
             trace_entry["auto_dry_run"] = True
         trace.append(trace_entry)
-        self._persist_turn(
+        persisted = self._persist_turn(
             session,
             status="waiting_approval",
             messages=history,
             pending_proposal=proposal,
         )
+        persisted_proposal = persisted.pending_proposal
+        if (
+            persisted_proposal is not None
+            and persisted_proposal.proposal_id != proposal.proposal_id
+        ):
+            # Dual-proposal CAS conflict: another runtime already stored a newer
+            # pending proposal. Surface that persisted state, never the discarded
+            # proposal from this turn.
+            trace_entry["superseded_by"] = persisted_proposal.proposal_id
+            reply = (
+                "检测到已有更新的待审批提案，本次提案未保存。\n"
+                + self._format_proposal_reply(persisted_proposal)
+            )
+            return AgentTurnResponse(
+                session_id=session_id,
+                status=persisted.status,
+                reply=reply,
+                proposal=persisted_proposal,
+                questions=[],
+                tool_trace=trace,
+            )
         return AgentTurnResponse(
             session_id=session_id,
-            status="waiting_approval",
+            status=persisted.status,
             reply=reply,
-            proposal=proposal,
+            proposal=persisted_proposal or proposal,
             questions=[],
             tool_trace=trace,
         )

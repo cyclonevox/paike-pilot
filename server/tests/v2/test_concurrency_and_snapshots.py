@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import sqlite3
 import threading
 from typing import Any
 
@@ -675,6 +676,78 @@ def test_concurrent_proposals_keep_newer_pending_proposal(tmp_path) -> None:
     assert saved.status == "waiting_approval"
 
 
+def test_dual_proposal_cas_conflict_returns_persisted_newer_proposal(tmp_path) -> None:
+    db_path = tmp_path / "proposal_vs_proposal_response.db"
+    paused_cmd = _PausedPersistTurnCommandService(db_path)
+    paused_cmd.save_session(
+        AgentSessionRecord(
+            session_id="sess_two_props_resp",
+            status="idle",
+            messages=[{"role": "user", "content": "历史请求"}],
+        )
+    )
+    query = SQLiteQueryService(db_path)
+    runtime_a = AgentRuntime(
+        paused_cmd,
+        query,
+        _optimal_solver(),
+        _PassingVerifier(),
+        ScriptedLLMTransport(
+            _proposal_script("prop_p1", "t_p1", summary="提案一")
+        ),
+    )
+    runtime_b = AgentRuntime(
+        SQLiteCommandService(db_path),
+        SQLiteQueryService(db_path),
+        _optimal_solver(),
+        _PassingVerifier(),
+        ScriptedLLMTransport(
+            _proposal_script("prop_p2", "t_p2", summary="提案二")
+        ),
+    )
+    results: list[Any] = []
+    errors: list[BaseException] = []
+
+    def run_a() -> None:
+        try:
+            results.append(runtime_a.handle_message("sess_two_props_resp", "提案一请求"))
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    thread = threading.Thread(target=run_a, daemon=True)
+    thread.start()
+    assert paused_cmd.persist_entered.wait(timeout=5)
+
+    response_b = runtime_b.handle_message("sess_two_props_resp", "提案二请求")
+    assert response_b.status == "waiting_approval"
+    proposal_two = response_b.proposal
+    assert proposal_two is not None
+    session_after_b = query.get_session("sess_two_props_resp")
+    assert session_after_b is not None
+    assert session_after_b.pending_proposal == proposal_two
+
+    paused_cmd.allow_persist.set()
+    thread.join(timeout=10)
+    assert not thread.is_alive()
+    assert errors == []
+    assert len(results) == 1
+    response_a = results[0]
+    assert response_a.status == "waiting_approval"
+    assert response_a.proposal == proposal_two
+    assert response_a.proposal is not None
+    assert response_a.proposal.proposal_id != "prop_p1"
+    assert "已有更新的待审批提案" in response_a.reply
+    assert "提案二" in response_a.reply
+    assert "提案一" not in response_a.reply
+    assert response_a.tool_trace[-1]["superseded_by"] == proposal_two.proposal_id
+
+    saved = query.get_session("sess_two_props_resp")
+    assert saved == session_after_b
+    assert saved is not None
+    assert saved.pending_proposal == proposal_two
+    assert saved.status == "waiting_approval"
+
+
 # ---- Nit #1: class/teacher name TOCTOU during solve ---- #
 
 
@@ -914,6 +987,7 @@ def test_query_service_wraps_multi_statement_reads_in_readonly_transaction(
     assert snapshot is not None
     upper = [statement.strip().upper() for statement in statements]
     assert "PRAGMA QUERY_ONLY = ON" in upper
+    assert "PRAGMA QUERY_ONLY = OFF" in upper
     assert "BEGIN" in upper
     assert not any(
         statement.startswith(("INSERT", "UPDATE", "DELETE"))
@@ -926,6 +1000,35 @@ def test_query_service_wraps_multi_statement_reads_in_readonly_transaction(
     upper_events = [statement.strip().upper() for statement in statements]
     assert "BEGIN" in upper_events
     assert "PRAGMA QUERY_ONLY = ON" in upper_events
+    assert "PRAGMA QUERY_ONLY = OFF" in upper_events
+
+
+def test_read_only_transaction_restores_query_only_off() -> None:
+    from app.queries.views import _read_only_transaction
+
+    conn = sqlite3.connect(":memory:")
+    try:
+        conn.execute("CREATE TABLE items(id INTEGER PRIMARY KEY)")
+        with _read_only_transaction(conn):
+            assert conn.execute("PRAGMA query_only").fetchone()[0] == 1
+            assert conn.execute("SELECT COUNT(*) FROM items").fetchone()[0] == 0
+            with pytest.raises(sqlite3.OperationalError):
+                conn.execute("INSERT INTO items(id) VALUES (1)")
+        assert conn.execute("PRAGMA query_only").fetchone()[0] == 0
+        conn.execute("INSERT INTO items(id) VALUES (1)")
+        conn.commit()
+        assert conn.execute("SELECT id FROM items").fetchall() == [(1,)]
+
+        with pytest.raises(RuntimeError, match="boom"):
+            with _read_only_transaction(conn):
+                assert conn.execute("PRAGMA query_only").fetchone()[0] == 1
+                raise RuntimeError("boom")
+        assert conn.execute("PRAGMA query_only").fetchone()[0] == 0
+        conn.execute("INSERT INTO items(id) VALUES (2)")
+        conn.commit()
+        assert conn.execute("SELECT id FROM items ORDER BY id").fetchall() == [(1,), (2,)]
+    finally:
+        conn.close()
 
 
 # ---- Nit #6: replace_existing without Settings sheet preserves settings ---- #
